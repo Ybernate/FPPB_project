@@ -546,3 +546,63 @@ def suggest_compounds(
         label = f"{name}" + (f" · {block1}" if block1 else "")
         out.append((label, value))
     return out
+
+
+def validate_occurrences(
+    conn: Optional[sqlite3.Connection] = None,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Audits the occurrences table for integrity issues (reviewer section 6, Medium).
+
+    Checks, without modifying anything:
+    - duplicate (organism, inchikey) occurrence rows,
+    - occurrences with missing/empty source_db attribution,
+    - reference_count aggregation consistency vs. lotus_ref_count + coconut_ref_count,
+    - occurrences pointing at an inchikey absent from the compounds table.
+    Returns a report dict with counts and small samples for diagnostics.
+    """
+    if conn is None:
+        conn = get_connection(db_path)
+    cur = conn.cursor()
+
+    dup_rows = cur.execute(
+        """
+        SELECT organism_id, inchikey, COUNT(*) AS n
+        FROM occurrences
+        GROUP BY organism_id, inchikey
+        HAVING COUNT(*) > 1
+        """
+    ).fetchall()
+
+    missing_source = cur.execute(
+        "SELECT COUNT(*) FROM occurrences WHERE source_db IS NULL OR TRIM(source_db) = ''"
+    ).fetchone()[0]
+
+    # reference_count should be >= the larger of its component counts (it aggregates them).
+    bad_refs = cur.execute(
+        """
+        SELECT id, reference_count, lotus_ref_count, coconut_ref_count
+        FROM occurrences
+        WHERE reference_count < COALESCE(lotus_ref_count, 0)
+           OR reference_count < COALESCE(coconut_ref_count, 0)
+        LIMIT 20
+        """
+    ).fetchall()
+
+    orphan_occ = cur.execute(
+        """
+        SELECT COUNT(*) FROM occurrences o
+        LEFT JOIN compounds c ON o.inchikey = c.inchikey
+        WHERE c.inchikey IS NULL
+        """
+    ).fetchone()[0]
+
+    return {
+        "duplicate_occurrence_groups": len(dup_rows),
+        "duplicate_sample": [dict(r) for r in dup_rows[:10]],
+        "occurrences_missing_source": int(missing_source),
+        "reference_aggregation_violations": len(bad_refs),
+        "reference_violation_sample": [dict(r) for r in bad_refs],
+        "orphan_occurrences": int(orphan_occ),
+        "ok": len(dup_rows) == 0 and missing_source == 0 and len(bad_refs) == 0 and orphan_occ == 0,
+    }

@@ -153,8 +153,41 @@ class TestReactomeClient:
         results = reactome_client.search_pathways_by_keyword("palabra_totalmente_inexistente_12345")
         assert results == []
 
+    @pytest.mark.network
+    @pytest.mark.parametrize(
+        "query",
+        ["Inflammation", "inflamación", "Apoptosis", "Cell cycle", "DNA repair", "Metabolism"],
+    )
+    def test_process_search_returns_pathways_for_real_processes(self, query: str):
+        """Regression: real biological processes must return pathways (not empty).
+
+        Previously every process query returned 0 because Reactome names arrived wrapped
+        in <span> HTML that broke the relevance filter and the display. Names are now
+        stripped of HTML before filtering/showing.
+        """
+        result = reactome_client.search_pathways(query)
+        assert result["pathways"], f"No pathways returned for real process '{query}'"
+        # Returned names must be clean (no HTML tags).
+        for p in result["pathways"]:
+            assert "<" not in p.get("name", ""), f"HTML leaked into pathway name: {p['name']!r}"
+
+    @pytest.mark.network
+    def test_process_search_rejects_clinical_condition(self):
+        """A disease term (migraine) returns no pathway results, only near-matches (V9)."""
+        result = reactome_client.search_pathways("Migraine")
+        assert result["pathways"] == []
+        names = " ".join(result["pathways"][i].get("name", "") for i in range(len(result["pathways"])))
+        assert "migration" not in names.lower()
+
+    def test_strip_html_cleans_reactome_markup(self):
+        """_strip_html removes the highlighting spans Reactome wraps around matches."""
+        dirty = '<span class="highlighting" >Apoptosis</span>'
+        assert reactome_client._strip_html(dirty) == "Apoptosis"
+        assert reactome_client._strip_html("Cell&nbsp;Cycle") == "Cell Cycle"
+
+    @pytest.mark.network
     def test_get_pathway_participants(self):
-        """Retrieves UniProt IDs participating in a pathway stId."""
+        """Retrieves UniProt IDs participating in a pathway stId (live Reactome)."""
         # Carbonic anhydrase hydration pathway
         uniprots = reactome_client.get_pathway_participants("R-HSA-1475029")
         assert len(uniprots) >= 8

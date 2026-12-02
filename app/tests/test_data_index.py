@@ -89,11 +89,20 @@ class TestPilotReplicationInDatabase:
         assert top_comp["lotus_ref_count"] == 55
         assert "curcumin" in top_comp["name"].lower()
 
-    def test_prepare_data_demo_execution(self, monkeypatch):
-        """scripts/prepare_data.py --demo builds the demo index cleanly and verifies it."""
-        monkeypatch.setattr("sys.argv", ["prepare_data.py", "--demo", "--force"])
+    def test_prepare_data_demo_execution(self, monkeypatch, tmp_path):
+        """scripts/prepare_data.py --demo builds the demo index cleanly and verifies it.
+
+        Builds into a TEMP db path so this test can never overwrite a user's real
+        (full) index at data/natural_products.db (review: Critical).
+        """
+        tmp_db = tmp_path / "demo_index.db"
+        monkeypatch.setattr(
+            "sys.argv",
+            ["prepare_data.py", "--demo", "--force", "--db-path", str(tmp_db)],
+        )
         exit_code = prepare_data.main()
         assert exit_code == 0, f"prepare_data.main() returned {exit_code}, expected 0"
+        assert tmp_db.exists(), "Demo build should have created the temp database"
 
     def test_prepare_data_fails_loudly_without_dumps(self, monkeypatch, tmp_path):
         """Default run must fail loudly (not silently seed) when raw dumps are absent (review D1)."""

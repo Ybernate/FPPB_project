@@ -55,6 +55,22 @@ def main() -> None:
             "Ejecute `python scripts/prepare_data.py --download` para construir el índice real."
         )
 
+    # Plain-language orientation so a newcomer (not only a specialist) can start.
+    with st.expander("❓ ¿Qué es esto y cómo se usa? (empieza aquí)", expanded=False):
+        st.markdown(
+            "**En una frase:** reúne lo que la ciencia abierta ha publicado sobre una planta "
+            "—sus moléculas, qué proteínas humanas se han medido en laboratorio y en qué rutas "
+            "biológicas participan— y muestra **qué tan completa** es esa evidencia y **dónde "
+            "faltan datos**.\n\n"
+            "**Tres formas de explorar:**\n"
+            "- 🌱 **Planta:** escribe una planta (ej. *cúrcuma*) y ve sus compuestos y evidencia.\n"
+            "- 🧪 **Molécula:** parte de un compuesto y ve en qué plantas aparece y qué proteínas toca.\n"
+            "- 🎯 **Proteína / Proceso:** parte de una proteína o un proceso biológico (ej. *inflamación*).\n\n"
+            "**Lo más importante:** esto es **evidencia de laboratorio**, no consejo médico. "
+            "Que falten datos **no** significa que la planta no sirva; significa que aún no se ha medido. "
+            "Cada resultado indica de qué base de datos proviene."
+        )
+
     # Mandatory Pre-clinical Disclaimer Banner across all pages
     disclaimers.render_preclinical_disclaimer()
 

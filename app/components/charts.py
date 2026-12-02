@@ -49,22 +49,30 @@ def render_data_funnel(
     not_found = r_data.get("not_found_count", 0)
     reactome_targets = max(0, unique_targets - not_found) if unique_targets > 0 else 0
 
+    # Labels name the UNIT of each stage (records vs structures vs molecules vs
+    # proteins) because these are different units of analysis, not one shrinking count.
     stages = [
-        "1. Registros en LOTUS / COCONUT",
-        "2. Estructuras distintas (InChIKey Bloque 1)",
-        "3. Coincidencia en ChEMBL",
-        "4. Con bioactividad humana (IC50/Ki)",
-        "5. Blancos proteicos individuales",
-        "6. Reconocidos en Reactome",
+        "1. Registros de ocurrencia (LOTUS/COCONUT)",
+        "2. Estructuras distintas (InChIKey bloque 1)",
+        "3. Moléculas con estructura en ChEMBL",
+        "4. Moléculas con bioactividad humana IC50/Ki",
+        "5. Proteínas humanas individuales medidas",
+        "6. Proteínas reconocidas en Reactome",
     ]
+    # Genuine values — zeros are shown as zero (not forced to 1), so an empty stage
+    # reads honestly instead of looking like it has one record (review: funnel zeros).
     values = [
-        max(1, total_records),
-        max(1, unique_structures),
-        max(1, chembl_matches),
-        max(1, mols_with_activity),
-        max(1, unique_targets),
-        max(1, reactome_targets),
+        total_records,
+        unique_structures,
+        chembl_matches,
+        mols_with_activity,
+        unique_targets,
+        reactome_targets,
     ]
+
+    if total_records == 0:
+        st.info("No hay registros de compuestos para construir el embudo de evidencia.")
+        return
 
     fig = go.Figure(
         go.Funnel(
@@ -82,7 +90,7 @@ def render_data_funnel(
 
     fig.update_layout(
         title={
-            "text": "<b>Embudo de Atrición de Evidencia Científica</b>",
+            "text": "<b>De registros botánicos a rutas biológicas</b>",
             "font": {"size": 16, "color": "#1B4332"},
             "x": 0.5,
             "xanchor": "center",
@@ -95,6 +103,15 @@ def render_data_funnel(
     )
 
     st.plotly_chart(fig)
+    st.caption(
+        "Cada etapa cuenta una cosa distinta (registros, estructuras, moléculas, proteínas): "
+        "es la pérdida de información al pasar de 'qué contiene la planta' a 'qué se ha medido', "
+        "no una reducción de una misma cantidad."
+    )
+    # Honest empty-stage callout.
+    first_zero = next((stages[i] for i, v in enumerate(values) if v == 0), None)
+    if first_zero:
+        st.caption(f"ℹ️ A partir de «{first_zero}» no hay datos todavía para esta planta.")
 
 
 def render_tripartite_network(
@@ -112,10 +129,12 @@ def render_tripartite_network(
         st.info("No hay suficientes interacciones moleculares para construir el grafo de red.")
         return
 
-    # Count targets per compound
+    # Count distinct targets per compound and measurements per (mol, target) edge.
     mol_target_map: dict[str, set[str]] = {}
     mol_name_map: dict[str, str] = {}
     target_name_map: dict[str, str] = {}
+    edge_measurements: dict[tuple[str, str], int] = {}
+    target_measurements: dict[str, int] = {}
 
     for c in compounds:
         cid = c.get("chembl_id")
@@ -129,17 +148,28 @@ def render_tripartite_network(
         if mol and u:
             mol_target_map.setdefault(mol, set()).add(u)
             target_name_map[u] = t_name
+            edge_measurements[(mol, u)] = edge_measurements.get((mol, u), 0) + 1
+            target_measurements[u] = target_measurements.get(u, 0) + 1
 
-    # Select top compounds by target count
-    sorted_mols = sorted(mol_target_map.keys(), key=lambda m: len(mol_target_map[m]), reverse=True)[:max_compounds]
+    # Select top compounds by distinct-target count, tie-broken by ID for determinism.
+    sorted_mols = sorted(
+        mol_target_map.keys(),
+        key=lambda m: (len(mol_target_map[m]), m),
+        reverse=True,
+    )[:max_compounds]
     if not sorted_mols:
         return
 
-    # Collect targets of these top compounds
-    selected_targets: set[str] = set()
+    # Prioritise targets deterministically: most measurements first, then name — so the
+    # truncation keeps a meaningful, reproducible set (not an arbitrary set ordering).
+    candidate_targets: set[str] = set()
     for m in sorted_mols:
-        selected_targets.update(mol_target_map[m])
-    target_list = list(selected_targets)[:max_targets]
+        candidate_targets.update(mol_target_map[m])
+    target_list = sorted(
+        candidate_targets,
+        key=lambda u: (target_measurements.get(u, 0), u),
+        reverse=True,
+    )[:max_targets]
 
     # Coordinate layout
     # Layer 0: Plant (x=0)
@@ -168,22 +198,27 @@ def render_tripartite_network(
         y = (j + 1) / (n_targets + 1)
         target_coords[t] = (2.0, y)
 
-    # Mol -> Target edges
+    # Mol -> Target edges, bucketed into width tiers by measurement count so thicker
+    # lines = more qualifying measurements (Plotly can't vary width within one trace).
+    tier_edges: dict[float, tuple[list, list]] = {1.0: ([], []), 2.0: ([], []), 3.5: ([], [])}
     for m in sorted_mols:
         mx, my = mol_coords[m]
         for t in mol_target_map[m]:
             if t in target_coords:
                 tx, ty = target_coords[t]
-                edge_x.extend([mx, tx, None])
-                edge_y.extend([my, ty, None])
+                n = edge_measurements.get((m, t), 1)
+                width = 3.5 if n >= 5 else (2.0 if n >= 2 else 1.0)
+                tier_edges[width][0].extend([mx, tx, None])
+                tier_edges[width][1].extend([my, ty, None])
 
-    edge_trace = go.Scatter(
-        x=edge_x,
-        y=edge_y,
-        line={"width": 1.2, "color": "rgba(45, 106, 79, 0.25)"},
-        hoverinfo="none",
-        mode="lines",
-    )
+    edge_traces = [
+        go.Scatter(
+            x=ex, y=ey,
+            line={"width": w, "color": "rgba(45, 106, 79, 0.28)"},
+            hoverinfo="none", mode="lines",
+        )
+        for w, (ex, ey) in tier_edges.items() if ex
+    ]
 
     # Nodes trace
     node_x = [0.0]
@@ -199,19 +234,24 @@ def render_tripartite_network(
         m_label = mol_name_map.get(m, m)
         node_x.append(mx)
         node_y.append(my)
-        node_text.append(f"🧪 <b>{m_label}</b> ({m})<br>Blancos reportados: {t_cnt}")
+        # Node size encodes distinct-target count; tooltip states both counts clearly.
+        n_meas_mol = sum(edge_measurements.get((m, u), 0) for u in mol_target_map[m])
+        node_text.append(
+            f"🧪 <b>{m_label}</b> ({m})<br>Blancos distintos: {t_cnt}<br>Mediciones: {n_meas_mol}"
+        )
         node_color.append("#D97706" if t_cnt >= 20 else "#2D6A4F")
         node_size.append(max(16, min(32, 14 + t_cnt // 4)))
 
-    # Add targets
+    # Add targets; size encodes number of qualifying measurements on that protein.
     for t in target_list:
         tx, ty = target_coords[t]
         t_label = target_name_map.get(t, t)
+        tn = target_measurements.get(t, 0)
         node_x.append(tx)
         node_y.append(ty)
-        node_text.append(f"🎯 <b>{t_label}</b> ({t})")
+        node_text.append(f"🎯 <b>{t_label}</b> ({t})<br>Mediciones: {tn}")
         node_color.append("#0284C7")
-        node_size.append(12)
+        node_size.append(max(10, min(22, 8 + tn)))
 
     node_trace = go.Scatter(
         x=node_x,
@@ -229,10 +269,10 @@ def render_tripartite_network(
     )
 
     fig = go.Figure(
-        data=[edge_trace, node_trace],
+        data=[*edge_traces, node_trace],
         layout=go.Layout(
             title={
-                "text": "<b>Red Tripartita: Planta → Moléculas → Blancos Proteicos</b>",
+                "text": "<b>Quién aporta los blancos: Planta → Moléculas → Proteínas</b>",
                 "font": {"size": 16, "color": "#1B4332"},
                 "x": 0.5,
                 "xanchor": "center",
@@ -249,6 +289,11 @@ def render_tripartite_network(
     )
 
     st.plotly_chart(fig)
+    st.caption(
+        "Tamaño del nodo de molécula = número de blancos distintos; grosor de línea = "
+        "número de mediciones. Si una sola molécula irradia casi todas las conexiones, la "
+        "cobertura de la planta depende de ese compuesto, no de la planta entera."
+    )
 
 
 def _pathway_molecule_hover(
@@ -522,3 +567,356 @@ def render_ranked_plant_bar(plant_potency: dict[str, int], max_plants: int = 15)
         margin={"l": 20, "r": 20, "t": 40, "b": 40}, height=max(300, 22 * len(names) + 100),
     )
     st.plotly_chart(fig)
+
+
+def render_phytochemical_composition(
+    compounds: list[dict[str, Any]], max_compounds: int = 20
+) -> None:
+    """Ranked bar of reported compounds by supporting references (reviewer A.2).
+
+    Answers: which compounds dominate the REPORTED phytochemical evidence. The x-axis is
+    the number of supporting references — explicitly NOT abundance or concentration;
+    literature frequency says nothing about how much of a metabolite the plant contains.
+    """
+    if not compounds:
+        st.info("No hay compuestos reportados para esta planta.")
+        return
+
+    def _refs(c: dict[str, Any]) -> int:
+        try:
+            return int(c.get("n_refs") or c.get("reference_count", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    ranked = sorted(compounds, key=_refs, reverse=True)[:max_compounds]
+    names = [(c.get("name") or c.get("nombre") or c.get("inchikey_block1") or "?") for c in reversed(ranked)]
+    refs = [_refs(c) for c in reversed(ranked)]
+    hover = []
+    for c in reversed(ranked):
+        src = str(c.get("source_db", "LOTUS"))
+        hover.append(
+            f"<b>{c.get('name') or c.get('inchikey_block1')}</b>"
+            f"<br>InChIKey: {c.get('inchikey', '')}"
+            f"<br>Referencias: {_refs(c)}"
+            f"<br>Fuente: {src}"
+            f"<br>ChEMBL: {c.get('chembl_id') or 'sin coincidencia'}"
+        )
+
+    fig = go.Figure(go.Bar(
+        x=refs, y=names, orientation="h",
+        marker={"color": "#2D6A4F", "line": {"width": 1, "color": "#D9E2D5"}},
+        hovertext=hover, hoverinfo="text",
+    ))
+    fig.update_layout(
+        title={"text": "<b>Composición fitoquímica reportada (por referencias)</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title="Número de referencias que reportan el compuesto",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 20, "t": 40, "b": 40}, height=max(320, 20 * len(names) + 120),
+    )
+    st.plotly_chart(fig)
+    st.caption(
+        "El eje mide cuántas publicaciones reportan el compuesto, **no** su abundancia ni "
+        "concentración en la planta."
+    )
+
+
+def render_target_evidence_bubble(activities: list[dict[str, Any]], max_targets: int = 25) -> None:
+    """Bubble chart: best pChEMBL vs target, bubble size = independent measurements.
+
+    Answers (reviewer B.3): which targets have the strongest experimental support —
+    distinguishing one very potent measurement from many supporting measurements. Uses
+    distinct ChEMBL documents as the size when provenance exists, else measurement rows.
+    """
+    if not activities:
+        st.info("No hay mediciones de bioactividad para graficar.")
+        return
+
+    by_target: dict[str, dict[str, Any]] = {}
+    for a in activities:
+        t = a.get("target") or a.get("target_pref_name") or a.get("uniprot")
+        if not t:
+            continue
+        try:
+            p = float(a.get("pchembl")) if a.get("pchembl") is not None else None
+        except (TypeError, ValueError):
+            p = None
+        d = by_target.setdefault(t, {"best": None, "rows": 0, "docs": set(), "types": set()})
+        d["rows"] += 1
+        if a.get("document_chembl_id"):
+            d["docs"].add(a["document_chembl_id"])
+        if a.get("tipo") or a.get("standard_type"):
+            d["types"].add(a.get("tipo") or a.get("standard_type"))
+        if p is not None:
+            d["best"] = p if d["best"] is None else max(d["best"], p)
+
+    rows = [(t, v) for t, v in by_target.items() if v["best"] is not None]
+    if not rows:
+        st.info("Ninguna medición tiene pChEMBL para ubicar en el gráfico.")
+        return
+    rows.sort(key=lambda kv: kv[1]["best"])
+    rows = rows[-max_targets:]
+
+    xs, ys, sizes, hover = [], [], [], []
+    for t, v in rows:
+        support = len(v["docs"]) if v["docs"] else v["rows"]
+        support_kind = "publicaciones" if v["docs"] else "mediciones"
+        xs.append(v["best"]); ys.append(t)
+        sizes.append(max(8, min(44, 8 + support * 6)))
+        hover.append(
+            f"<b>{t}</b><br>Mejor pChEMBL: {v['best']:.2f}"
+            f"<br>Soporte: {support} {support_kind}"
+            f"<br>Ensayos: {', '.join(sorted(v['types'])) or 'n/d'}"
+        )
+
+    fig = go.Figure(go.Scatter(
+        x=xs, y=ys, mode="markers",
+        marker={"size": sizes, "color": "#0072B2", "opacity": 0.65,
+                "line": {"width": 1, "color": "#FFFFFF"}},
+        hovertext=hover, hoverinfo="text",
+    ))
+    fig.add_vline(x=6.0, line_dash="dash", line_color="#D55E00",
+                  annotation_text="pChEMBL 6", annotation_position="top")
+    fig.update_layout(
+        title={"text": "<b>Fuerza de la evidencia por blanco</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title="Mejor pChEMBL observado", yaxis_title="",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 20, "t": 40, "b": 40}, height=max(320, 20 * len(rows) + 120),
+    )
+    st.plotly_chart(fig)
+    st.caption(
+        "Posición = potencia máxima; tamaño = cuánto soporte independiente tiene el blanco. "
+        "Repetir mediciones no equivale a estudios independientes."
+    )
+
+
+def render_enrichment_bubble(
+    pathways: list[dict[str, Any]], max_pathways: int = 20
+) -> None:
+    """Enrichment bubble plot: coverage vs significance, size = entities found (reviewer D.1).
+
+    Reveals what the bar chart cannot: a pathway may be very significant yet cover few of
+    its participants (or vice versa).
+    """
+    from app.core import reactome_client
+
+    if not pathways:
+        st.info("No hay rutas enriquecidas para graficar.")
+        return
+
+    xs, ys, sizes, hover, colors = [], [], [], [], []
+    for p in pathways[:max_pathways]:
+        found = int(p.get("entities_found", 0) or 0)
+        total = int(p.get("entities_total", 0) or 0)
+        if total <= 0:
+            continue
+        coverage = found / total
+        fdr = float(p.get("fdr", 1.0) or 1.0)
+        neg_log = min(16.0, -math.log10(max(fdr, 1e-16)))
+        st_id = p.get("stId") or p.get("id") or ""
+        es = reactome_client.translate_pathway_name(p.get("name", ""), st_id=st_id)
+        xs.append(round(coverage, 3)); ys.append(round(neg_log, 2))
+        sizes.append(max(8, min(44, 6 + found * 2)))
+        colors.append("#E69F00" if reactome_client.is_ca_panel_pathway(p) else "#009E73")
+        hover.append(
+            f"<b>{es}</b> · {st_id}<br>Cobertura: {found}/{total} ({coverage:.0%})"
+            f"<br>FDR: {fdr:.2e}<br>−log₁₀FDR: {neg_log:.2f}"
+        )
+    if not xs:
+        st.info("Las rutas no traen cobertura de participantes para el gráfico de burbujas.")
+        return
+
+    fig = go.Figure(go.Scatter(
+        x=xs, y=ys, mode="markers",
+        marker={"size": sizes, "color": colors, "opacity": 0.7,
+                "line": {"width": 1, "color": "#FFFFFF"}},
+        hovertext=hover, hoverinfo="text",
+    ))
+    fig.update_layout(
+        title={"text": "<b>Enriquecimiento: cobertura vs significancia</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title="Cobertura de la ruta (proteínas medidas / participantes)",
+        yaxis_title="Significancia (−log₁₀ FDR)",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 20, "t": 40, "b": 40}, height=380,
+    )
+    st.plotly_chart(fig)
+    st.caption(
+        "Tamaño de burbuja = proteínas medidas en la ruta. El enriquecimiento no demuestra "
+        "activación, inhibición ni eficacia terapéutica."
+    )
+
+
+def render_evidence_quality(activities: list[dict[str, Any]]) -> None:
+    """Breaks down the measurements supporting a target/process (reviewer C.3).
+
+    Shows how much evidence actually supports the result: IC50 vs Ki, exact vs censored
+    relations, pChEMBL availability, and distinct supporting publications when known.
+    """
+    if not activities:
+        st.info("No hay mediciones para describir la calidad de la evidencia.")
+        return
+
+    n = len(activities)
+    ic50 = sum(1 for a in activities if (a.get("tipo") or a.get("standard_type")) == "IC50")
+    ki = sum(1 for a in activities if (a.get("tipo") or a.get("standard_type")) == "Ki")
+    exact = sum(1 for a in activities if (a.get("relacion") or a.get("standard_relation", "=")) == "=")
+    censored = n - exact
+    with_p = sum(1 for a in activities if a.get("pchembl") is not None)
+    docs = {a.get("document_chembl_id") for a in activities if a.get("document_chembl_id")}
+
+    labels = ["IC50", "Ki", "Relación exacta (=)", "Relación censurada (>,<)", "Con pChEMBL", "Sin pChEMBL"]
+    values = [ic50, ki, exact, censored, with_p, n - with_p]
+    colors = ["#0072B2", "#56B4E9", "#009E73", "#E69F00", "#2D6A4F", "#999999"]
+
+    fig = go.Figure(go.Bar(
+        x=values, y=labels, orientation="h",
+        marker={"color": colors, "line": {"width": 1, "color": "#D9E2D5"}},
+        text=values, textposition="outside",
+    ))
+    fig.update_layout(
+        title={"text": "<b>Calidad y composición de la evidencia</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title=f"Mediciones (total {n})", yaxis_title="",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 40, "t": 40, "b": 40}, height=320,
+    )
+    st.plotly_chart(fig)
+    cap = f"{n} mediciones en total. "
+    if docs:
+        cap += f"{len(docs)} publicaciones distintas (ChEMBL document). "
+    else:
+        cap += "Sin identificador de publicación en estos datos. "
+    cap += "IC50 y Ki no son intercambiables; se mantienen separados."
+    st.caption(cap)
+
+
+def render_botanical_distribution(plants: list[dict[str, Any]], max_plants: int = 15) -> None:
+    """Botanical distribution distinguishing records, references and source (reviewer B.1).
+
+    Separates the measurements that the old single-bar chart conflated: number of source
+    records vs number of supporting references, coloured by source database.
+    """
+    if not plants:
+        st.info("No se encontraron especies vegetales asociadas a este compuesto.")
+        return
+
+    def _refs(p: dict[str, Any]) -> int:
+        try:
+            return int(p.get("n_refs") or p.get("reference_count", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    ranked = sorted(plants, key=_refs, reverse=True)[:max_plants]
+    names = [p.get("canonical_name", "?") for p in reversed(ranked)]
+    refs = [_refs(p) for p in reversed(ranked)]
+    sources = [str(p.get("source_db", "LOTUS")) for p in reversed(ranked)]
+    n_species = len({p.get("canonical_name") for p in plants if p.get("canonical_name")})
+
+    palette = {"LOTUS": "#0072B2", "COCONUT": "#D55E00"}
+    colors = [palette.get(s.split(",")[0].strip(), "#009E73") for s in sources]
+
+    fig = go.Figure(go.Bar(
+        x=refs, y=names, orientation="h",
+        marker={"color": colors, "line": {"width": 1, "color": "#D9E2D5"}},
+        text=sources, textposition="outside",
+        hovertext=[f"<b>{n}</b><br>Referencias: {r}<br>Fuente: {s}" for n, r, s in zip(names, refs, sources)],
+        hoverinfo="text",
+    ))
+    fig.update_layout(
+        title={"text": f"<b>Distribución botánica — {n_species} especie(s) distinta(s)</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title="Referencias que reportan el compuesto en la especie",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 40, "t": 40, "b": 40}, height=max(320, 20 * len(names) + 120),
+    )
+    st.plotly_chart(fig)
+    st.caption(
+        "Registros de ocurrencia, referencias de soporte, especies distintas y base fuente "
+        "son medidas diferentes y no deben confundirse."
+    )
+
+
+def render_pathway_evidence_detail(
+    pathways: list[dict[str, Any]],
+    activities: list[dict[str, Any]],
+) -> None:
+    """Per-pathway evidence explorer (reviewer D.2): which proteins and molecules
+    contribute to a chosen enriched pathway, showing the two evidence layers separately.
+
+    Uses a selectbox (robust and testable) rather than chart click events. Pathway
+    membership (Reactome) and measured molecules (ChEMBL) are presented as distinct
+    layers, never implying a molecule regulates the whole pathway.
+    """
+    from app.core import reactome_client
+
+    if not pathways:
+        return
+
+    options = {}
+    for p in pathways:
+        st_id = p.get("stId") or p.get("id") or ""
+        es = reactome_client.translate_pathway_name(p.get("name", ""), st_id=st_id)
+        options[f"{es} · {st_id}"] = p
+
+    choice = st.selectbox(
+        "Explorar una ruta en detalle:",
+        list(options.keys()),
+        key="pathway_detail_select",
+    )
+    p = options.get(choice)
+    if not p:
+        return
+
+    st_id = p.get("stId") or p.get("id") or ""
+    en = p.get("name", "")
+    es = reactome_client.translate_pathway_name(en, st_id=st_id)
+    found = p.get("entities_found", 0)
+    total = p.get("entities_total", 0)
+    fdr = p.get("fdr", 1.0)
+    url = f"https://reactome.org/content/detail/{st_id}" if st_id else None
+
+    st.markdown(
+        f"**{es}**  \n"
+        f"<span style='color:#6B7280'>{en} · "
+        + (f"[{st_id}]({url})" if url else st_id)
+        + f" · FDR {float(fdr):.2e} · cobertura {found}/{total}</span>",
+        unsafe_allow_html=True,
+    )
+
+    participants = set(p.get("participants") or [])
+    measured = [a for a in activities if a.get("uniprot") in participants] if participants else []
+
+    col_prot, col_mol = st.columns(2)
+    with col_prot:
+        st.markdown("**🧩 Proteínas de la ruta (Reactome)**")
+        if participants:
+            measured_u = {a.get("uniprot") for a in measured}
+            lines = []
+            for u in sorted(participants)[:20]:
+                mark = "✔ medida" if u in measured_u else "— sin medición"
+                lines.append(f"- `{u}` {mark}")
+            st.markdown("\n".join(lines) + ("\n- …" if len(participants) > 20 else ""))
+            st.caption("Pertenencia curada por Reactome. '✔ medida' = también tiene datos en ChEMBL.")
+        else:
+            st.caption("Participantes no disponibles para esta ruta.")
+    with col_mol:
+        st.markdown("**🎯 Moléculas medidas sobre esas proteínas (ChEMBL)**")
+        if measured:
+            best: dict[str, tuple[float, int]] = {}
+            for a in measured:
+                mol = a.get("chembl_mol")
+                try:
+                    pv = float(a.get("pchembl")) if a.get("pchembl") is not None else None
+                except (TypeError, ValueError):
+                    pv = None
+                if not mol:
+                    continue
+                cur_best, cur_n = best.get(mol, (0.0, 0))
+                best[mol] = (max(cur_best, pv or 0.0), cur_n + 1)
+            for mol, (bp, n) in sorted(best.items(), key=lambda kv: kv[1][0], reverse=True)[:15]:
+                st.markdown(f"- `{mol}` · pChEMBL máx {bp:.1f} · {n} medición(es)")
+            st.caption("Medición cuantitativa de ChEMBL. No implica que regulen la ruta completa.")
+        else:
+            st.caption("Ninguna molécula del conjunto se midió sobre proteínas de esta ruta.")

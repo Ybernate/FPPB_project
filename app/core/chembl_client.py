@@ -304,36 +304,43 @@ def match_molecules_by_inchikey(
     if not missing_keys:
         return results
 
-    # 2. Query ChEMBL REST API in batches of 25
+    # 2. Query ChEMBL REST API in batches of 25, fetched CONCURRENTLY. Batches are
+    #    independent, so a thread pool collapses what was ~10 sequential round-trips
+    #    (with sleeps) into a few parallel ones — a large part of the cold-plant latency.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _safe_float(val: Any) -> Optional[float]:
+        if val is None:
+            return None
+        try:
+            return float(val)
+        except (ValueError, TypeError):
+            return None
+
     batch_size = max(1, min(batch_size, 25))
-    for i in range(0, len(missing_keys), batch_size):
-        batch = missing_keys[i : i + batch_size]
+    batches = [missing_keys[i : i + batch_size] for i in range(0, len(missing_keys), batch_size)]
+
+    def _fetch(batch: list[str]) -> tuple[list[str], Optional[dict[str, Any]]]:
         q = ",".join(batch)
         url = (
             f"{CHEMBL_BASE_URL}/molecule.json?"
             f"molecule_structures__standard_inchi_key__in={urllib.parse.quote(q)}"
             f"&limit=100&only=molecule_chembl_id,pref_name,molecule_structures,molecule_properties"
         )
+        return batch, _http_get_json(url, timeout=timeout)
 
-        resp = _http_get_json(url, timeout=timeout)
-        matched_in_batch: set[str] = set()
-
-        if resp and "molecules" in resp:
-            for m in resp["molecules"]:
-                structs = m.get("molecule_structures") or {}
-                m_ik = structs.get("standard_inchi_key")
-                if m_ik:
+    workers = max(1, min(8, len(batches)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for batch, resp in pool.map(_fetch, batches):
+            matched_in_batch: set[str] = set()
+            if resp and "molecules" in resp:
+                for m in resp["molecules"]:
+                    structs = m.get("molecule_structures") or {}
+                    m_ik = structs.get("standard_inchi_key")
+                    if not m_ik:
+                        continue
                     props = m.get("molecule_properties") or {}
                     cid = m.get("molecule_chembl_id")
-
-                    def _safe_float(val: Any) -> Optional[float]:
-                        if val is None:
-                            return None
-                        try:
-                            return float(val)
-                        except (ValueError, TypeError):
-                            return None
-
                     mol_data = {
                         "molecule_chembl_id": cid,
                         "chembl_id": cid,
@@ -350,16 +357,11 @@ def match_molecules_by_inchikey(
                     matched_in_batch.add(m_ik)
                     if use_cache:
                         _save_to_cache(f"chembl:molecule:ik:{m_ik}", "/chembl/api/data/molecule.json", mol_data, db_path=db_path)
-
-        # Cache negative matches to prevent repeated failed lookups
-        if use_cache:
-            for ik in batch:
-                if ik not in matched_in_batch:
-                    _save_to_cache(f"chembl:molecule:ik:{ik}", "/chembl/api/data/molecule.json", {}, db_path=db_path)
-
-        # Courtesy sleep for network requests
-        if resp is not None and i + batch_size < len(missing_keys):
-            time.sleep(0.1)
+            # Cache negative matches to avoid repeated failed lookups.
+            if use_cache:
+                for ik in batch:
+                    if ik not in matched_in_batch:
+                        _save_to_cache(f"chembl:molecule:ik:{ik}", "/chembl/api/data/molecule.json", {}, db_path=db_path)
 
     return results
 
@@ -585,14 +587,17 @@ def get_compounds_for_target(
     #    returns the biologically interesting hits (efficiency for Protein/Process mode).
     relation_param = "&standard_relation=%3D" if exact_only else ""
     pchembl_param = f"&pchembl_value__gte={pchembl_min}" if pchembl_min is not None else ""
-    url = (
+    base_url = (
         f"{CHEMBL_BASE_URL}/activity.json?target_chembl_id={tid}"
         f"&standard_type__in=IC50,Ki&standard_units=nM&target_organism=Homo%20sapiens"
-        f"{pchembl_param}{relation_param}&order_by=-pchembl_value&limit={min(limit, 500)}"
+        f"{pchembl_param}{relation_param}&limit={min(limit, 500)}"
         f"&only=molecule_chembl_id,target_chembl_id,standard_type,standard_relation,standard_value,pchembl_value"
     )
-
-    data = _http_get_json(url, timeout=timeout)
+    # Try potency-ordered first; fall back to unordered on a transient server error so a
+    # one-off HTTP 500 never turns into an empty result. Sorting is also enforced below.
+    data = _http_get_json(base_url + "&order_by=-pchembl_value", timeout=timeout)
+    if data is None:
+        data = _http_get_json(base_url, timeout=timeout)
     results: list[dict[str, Any]] = []
 
     if data and "activities" in data:
@@ -622,6 +627,9 @@ def get_compounds_for_target(
                     "pchembl": p,
                 }
             )
+
+    # Enforce potency ordering client-side (robust even when order_by was dropped).
+    results.sort(key=lambda r: (r.get("pchembl") is not None, r.get("pchembl") or 0.0), reverse=True)
 
     if use_cache:
         _save_to_cache(cache_key, "/chembl/api/data/activity.json", results, db_path=db_path)
@@ -812,15 +820,16 @@ def get_activities_for_molecules(
     chembl_ids: list[str],
     max_workers: int = 8,
     use_cache: bool = True,
-    timeout: float = 15.0,
+    timeout: float = 20.0,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Fetches activities for many molecules concurrently (efficiency).
+    """Fetches activities for MANY molecules using ChEMBL's bulk ``molecule_chembl_id__in``.
 
-    Cache hits (pilot in-memory or on-disk api_cache) resolve with no network call;
-    only genuine misses hit ChEMBL, and those run on a small thread pool so a plant
-    with dozens of matched compounds no longer pays a sequential network penalty.
-    Returns {chembl_id: [activity, ...]}.
+    This collapses what used to be one paginated request per molecule (dozens of
+    round-trips) into a handful of batched requests (25 molecules each, fetched
+    concurrently) — the main cause of slow first-time plant checks. Cache hits (pilot
+    in-memory or on-disk api_cache) resolve with no network call. Returns
+    {chembl_id: [activity, ...]} and writes each molecule's result back to the cache.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -828,11 +837,9 @@ def get_activities_for_molecules(
     if not ids:
         return {}
 
+    _preload_pilot_data()
     results: dict[str, list[dict[str, Any]]] = {}
     misses: list[str] = []
-
-    # Resolve cache hits synchronously (cheap, no network).
-    _preload_pilot_data()
     for cid in ids:
         if cid in _PILOT_ACTIVITIES_BY_MOL:
             results[cid] = list(_PILOT_ACTIVITIES_BY_MOL[cid])
@@ -841,14 +848,114 @@ def get_activities_for_molecules(
         else:
             misses.append(cid)
 
-    if misses:
-        workers = max(1, min(max_workers, len(misses)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            fetched = pool.map(
-                lambda c: (c, get_activities_for_molecule(c, use_cache=use_cache, timeout=timeout, db_path=db_path)),
-                misses,
-            )
-            for cid, acts in fetched:
-                results[cid] = acts
+    if not misses:
+        return results
+
+    batches = [misses[i : i + 25] for i in range(0, len(misses), 25)]
+
+    def _fetch_batch(batch: list[str]) -> dict[str, list[dict[str, Any]]]:
+        q = ",".join(batch)
+        url: Optional[str] = (
+            f"{CHEMBL_BASE_URL}/activity.json?molecule_chembl_id__in={urllib.parse.quote(q)}"
+            f"&standard_type__in=IC50,Ki&standard_units=nM&target_organism=Homo%20sapiens&limit=1000"
+            f"&only=molecule_chembl_id,target_chembl_id,target_pref_name,standard_type,"
+            f"standard_relation,standard_value,pchembl_value,document_chembl_id"
+        )
+        raw: list[dict[str, Any]] = []
+        pages = 0
+        while url and pages < 20:
+            pages += 1
+            data = _http_get_json(url, timeout=timeout)
+            if not data or "activities" not in data:
+                break
+            raw.extend(data["activities"])
+            nxt = (data.get("page_meta") or {}).get("next")
+            url = ("https://www.ebi.ac.uk" + nxt) if nxt else None
+
+        # Resolve target details once per batch (shared across its molecules).
+        target_ids = list({a["target_chembl_id"] for a in raw if a.get("target_chembl_id")})
+        targets_info = _get_target_details(target_ids, use_cache=use_cache, timeout=timeout, db_path=db_path)
+
+        per_mol: dict[str, list[dict[str, Any]]] = {b: [] for b in batch}
+        for a in raw:
+            mol = (a.get("molecule_chembl_id") or "").upper()
+            tid = a.get("target_chembl_id")
+            t = targets_info.get(tid, {})
+            if t.get("target_type") != "SINGLE PROTEIN" or not t.get("uniprot"):
+                continue
+
+            def _f(v: Any) -> Optional[float]:
+                try:
+                    return float(v) if v is not None else None
+                except (ValueError, TypeError):
+                    return None
+
+            tname = t.get("pref_name") or a.get("target_pref_name", "")
+            per_mol.setdefault(mol, []).append({
+                "chembl_mol": mol,
+                "inchikey": "",
+                "target_chembl_id": tid,
+                "target_pref_name": tname,
+                "target": tname,
+                "uniprot": t["uniprot"],
+                "standard_type": a.get("standard_type", ""),
+                "tipo": a.get("standard_type", ""),
+                "standard_relation": a.get("standard_relation", "="),
+                "relacion": a.get("standard_relation", "="),
+                "valor_nM": _f(a.get("standard_value")),
+                "pchembl": _f(a.get("pchembl_value")),
+                "document_chembl_id": a.get("document_chembl_id"),
+            })
+        return per_mol
+
+    workers = max(1, min(max_workers, len(batches)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for per_mol in pool.map(_fetch_batch, batches):
+            for mol, acts in per_mol.items():
+                results[mol] = acts
+                if use_cache:
+                    _save_to_cache(f"chembl:activities:{mol}", "/chembl/api/data/activity.json", acts, db_path=db_path)
 
     return results
+
+
+def get_molecule_by_chembl_id(
+    chembl_id: str,
+    use_cache: bool = True,
+    timeout: float = 12.0,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> Optional[dict[str, Any]]:
+    """Fetches a molecule's structure and name from ChEMBL by its molecule ChEMBL ID.
+
+    Lets the Molecule tab draw a 2D structure even when the user enters a bare ChEMBL
+    ID or InChIKey not present in the local index. Returns a dict with keys
+    name, chembl_id, inchikey, inchikey_block1, smiles — or None if not found.
+    """
+    _preload_pilot_data()
+    cid = (chembl_id or "").strip().upper()
+    if not cid.startswith("CHEMBL"):
+        return None
+
+    cache_key = f"chembl:molecule:id:{cid}"
+    if use_cache and (cached := _get_from_cache(cache_key, db_path=db_path)) is not None:
+        return cached or None
+
+    url = (
+        f"{CHEMBL_BASE_URL}/molecule/{urllib.parse.quote(cid)}.json"
+        f"?only=molecule_chembl_id,pref_name,molecule_structures"
+    )
+    data = _http_get_json(url, timeout=timeout)
+    result: Optional[dict[str, Any]] = None
+    if data and data.get("molecule_chembl_id"):
+        structs = data.get("molecule_structures") or {}
+        ik = structs.get("standard_inchi_key", "") or ""
+        result = {
+            "name": data.get("pref_name") or cid,
+            "chembl_id": data.get("molecule_chembl_id"),
+            "inchikey": ik,
+            "inchikey_block1": ik.split("-")[0] if ik else "",
+            "smiles": structs.get("canonical_smiles", "") or "",
+        }
+    if use_cache:
+        _save_to_cache(cache_key, "/chembl/api/data/molecule.json", result or {}, db_path=db_path)
+    return result

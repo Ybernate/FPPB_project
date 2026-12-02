@@ -41,17 +41,19 @@ def render_taxonomic_confirmation_card(resolved_info: dict[str, Any]) -> None:
 
 
 def render_data_coverage_score_card(score_dict: dict[str, Any]) -> None:
-    """Renders the Data Coverage Score card with full 5-component breakdown and formula."""
+    """Renders the Data Coverage Score as an interpretable evidence-coverage profile.
+
+    Each of the five components is shown as a progress bar with its real numerator and
+    denominator (so the score is interpretable, not decorative) and a plain-language
+    line about which gap it reveals. When the activity analysis was capped the score is
+    labelled provisional.
+    """
     if not score_dict:
         return
 
     score_val = score_dict.get("score", 0.0)
-    score_display = f"{int(round(score_val))} / 100"
+    provisional = score_dict.get("provisional", False)
 
-    st.subheader("Puntaje de Cobertura de Datos")
-    st.metric(label="Puntaje de Cobertura de Datos", value=score_display)
-
-    # Component breakdown columns
     A = score_dict.get("A", 0.0)
     B = score_dict.get("B", 0.0)
     C = score_dict.get("C", 0.0)
@@ -59,44 +61,71 @@ def render_data_coverage_score_card(score_dict: dict[str, Any]) -> None:
     E = score_dict.get("E", 0.0)
     total_structures = score_dict.get("total_structures", 0)
     matched_count = score_dict.get("matched_count", 0)
+    targets_with_meas = score_dict.get("targets_with_measurements", 0)
     target_count = score_dict.get("target_count", 0)
+    replicated = score_dict.get("replicated_target_count", 0)
+    e_basis = score_dict.get("e_basis", "mediciones")
+    cov = score_dict.get("analysis_coverage", {}) or {}
 
-    with st.expander("📊 Desglose de componentes del puntaje (A, B, C, D, E)", expanded=True):
-        st.markdown(
-            r"$$\text{Puntaje} = 100 \times (0.10 \cdot A + 0.20 \cdot B_w + 0.30 \cdot C_w + 0.15 \cdot D + 0.25 \cdot E)$$"
+    st.subheader("Perfil de Cobertura de Evidencia")
+    st.metric(
+        label="Puntaje de Cobertura de Datos",
+        value=f"{int(round(score_val))} / 100",
+        delta="provisional" if provisional else None,
+        delta_color="off",
+    )
+    st.caption(
+        "¿Qué tan completa es la evidencia científica abierta de esta planta? "
+        "0 = sin evidencia; 100 = caracterización muy completa. "
+        "No mide eficacia ni seguridad."
+    )
+    if provisional:
+        st.info(
+            f"Puntaje **provisional**: se analizó la bioactividad de "
+            f"{cov.get('analysed', 0)} de {cov.get('matched', 0)} compuestos con coincidencia "
+            f"en ChEMBL (priorizados por número de referencias). Los componentes C y E son una "
+            f"cota inferior; el puntaje solo puede subir al analizar el resto."
         )
 
-        c1, c2, c3, c4, c5 = st.columns(5)
-        with c1:
-            st.metric(
-                label="A: Compuestos",
-                value=f"{A:.2f}",
-                help=f"Compuestos reportados en bases (N = {total_structures}, escala logarítmica hasta 100)",
-            )
-        with c2:
-            st.metric(
-                label="B: Match ChEMBL",
-                value=f"{B:.2f}",
-                help=f"Coincidencia estructural con ChEMBL ponderada por citas ({matched_count}/{total_structures})",
-            )
-        with c3:
-            st.metric(
-                label="C: Con Blancos",
-                value=f"{C:.2f}",
-                help=f"Compuestos con blancos proteicos humanos medidos ponderados por citas",
-            )
-        with c4:
-            st.metric(
-                label="D: Reactome",
-                value=f"{D:.2f}",
-                help=f"Fracción de blancos proteicos mapeados en rutas Reactome ({target_count} dianas)",
-            )
-        with c5:
-            st.metric(
-                label="E: Profundidad",
-                value=f"{E:.2f}",
-                help="Fracción de blancos con replicación experimental (>= 2 mediciones)",
-            )
+    # Five components as progress bars with real numerator/denominator.
+    def _bar(label: str, frac: float, detail: str, question: str) -> None:
+        pct = max(0.0, min(1.0, float(frac)))
+        st.markdown(f"**{label}** — {detail}")
+        st.progress(pct)
+        st.caption(question)
+
+    with st.expander("📊 Desglose de los 5 componentes", expanded=True):
+        st.caption(
+            "Puntaje = 100 × (0.10·A + 0.20·B + 0.30·C + 0.15·D + 0.25·E). "
+            "Las ponderaciones son una propuesta del autor, aún no validada."
+        )
+        _bar(
+            "A · Compuestos reportados", A,
+            f"{total_structures} estructuras en LOTUS/COCONUT (escala logarítmica hasta 100)",
+            "¿Qué tanta química básica se ha reportado para esta planta?",
+        )
+        _bar(
+            "B · Coincidencia en ChEMBL", B,
+            f"{matched_count} / {total_structures} compuestos con estructura en ChEMBL (ponderado por citas)",
+            "¿Cuánta de esa química es evaluable en repositorios de bioactividad?",
+        )
+        _bar(
+            "C · Con blancos medidos", C,
+            f"{targets_with_meas} / {total_structures} compuestos con ≥1 medición IC50/Ki humana (ponderado por citas)",
+            "¿Cuánta química tiene ensayos cuantitativos sobre proteínas humanas?",
+        )
+        _bar(
+            "D · Reconocidos en Reactome", D,
+            f"blancos proteicos mapeados en rutas Reactome ({target_count} dianas en total)",
+            "¿Cuántos de los blancos están ubicados en rutas biológicas conocidas?",
+        )
+        e_label = "publicaciones independientes" if e_basis == "publicaciones" else "mediciones repetidas"
+        _bar(
+            "E · Profundidad de evidencia", E,
+            f"{replicated} / {target_count} blancos con ≥2 {e_label}",
+            f"¿Cuántos blancos tienen soporte repetido? (base: {e_label}; "
+            "repetir mediciones no equivale a estudios independientes)",
+        )
 
 
 def render_molecule_evidence_card(evidence_dict: dict[str, Any]) -> None:

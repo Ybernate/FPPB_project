@@ -76,35 +76,61 @@ def _resolve_molecule_entity(query: str, detected_type: str) -> Optional[dict[st
         fb = top.get("inchikey_block1") or (ik.split("-")[0] if "-" in ik else ik)
         chembl_match = chembl_client.match_molecules_by_inchikey([ik]) if ik else {}
         cid = chembl_match.get(ik, {}).get("chembl_id")
-        return {
+        return _backfill_structure({
             "name": top.get("name") or q,
             "chembl_id": cid,
             "inchikey": ik,
             "inchikey_block1": fb,
             "smiles": top.get("smiles", ""),
-        }
+        })
 
-    # Raw ChEMBL ID not in the local compounds table: resolve via ChEMBL.
+    # Raw ChEMBL ID not in the local compounds table: resolve structure via ChEMBL.
     if detected_type == "CHEMBL_ID":
-        return {
+        return _backfill_structure({
             "name": q.upper(),
             "chembl_id": q.upper(),
             "inchikey": "",
             "inchikey_block1": "",
             "smiles": "",
-        }
+        })
 
-    # Raw InChIKey.
+    # Raw InChIKey: match against ChEMBL to recover a ChEMBL ID, then its structure.
     if detected_type in ("INCHIKEY", "INCHIKEY_BLOCK1"):
-        return {
+        full = q if detected_type == "INCHIKEY" else ""
+        cid = None
+        if full:
+            cid = chembl_client.match_molecules_by_inchikey([full]).get(full, {}).get("chembl_id")
+        return _backfill_structure({
             "name": q,
-            "chembl_id": None,
+            "chembl_id": cid,
             "inchikey": q,
             "inchikey_block1": q.split("-")[0],
             "smiles": "",
-        }
+        })
 
     return None
+
+
+def _backfill_structure(entity: dict[str, Any]) -> dict[str, Any]:
+    """Fills in a missing SMILES (and name/InChIKey) from ChEMBL so a 2D structure draws.
+
+    This is why the Molecule tab previously showed no structure for a bare ChEMBL ID or
+    InChIKey input: the resolved entity had no SMILES. We fetch it once, cached.
+    """
+    if entity.get("smiles"):
+        return entity
+    cid = entity.get("chembl_id")
+    if not cid:
+        return entity
+    fetched = chembl_client.get_molecule_by_chembl_id(cid)
+    if fetched:
+        entity["smiles"] = entity.get("smiles") or fetched.get("smiles", "")
+        if not entity.get("inchikey") and fetched.get("inchikey"):
+            entity["inchikey"] = fetched["inchikey"]
+            entity["inchikey_block1"] = fetched.get("inchikey_block1", "")
+        if (not entity.get("name") or entity["name"] == cid) and fetched.get("name"):
+            entity["name"] = fetched["name"]
+    return entity
 
 
 def render_molecule_tab() -> None:
@@ -186,20 +212,34 @@ def render_molecule_tab() -> None:
     disclaimers.render_preclinical_disclaimer()
     disclaimers.render_stereoisomer_notice()
 
-    # Charts first (review V7)
+    # Charts first (review V7). Each answers one question (reviewer §4B).
     st.markdown("---")
     st.subheader("Visualizaciones")
-    tab_plants, tab_targets, tab_paths = st.tabs([
-        "🌿 Plantas Fuente",
-        "🎯 Blancos Proteicos",
+    tab_plants, tab_targets, tab_strength, tab_paths = st.tabs([
+        "🌿 Distribución Botánica",
+        "🎯 Potencia por Blanco",
+        "💪 Fuerza de Evidencia",
         "📊 Rutas Reactome",
     ])
     with tab_plants:
-        charts.render_compound_plants_bar(plants)
+        st.caption("¿En qué plantas se ha reportado esta molécula, y con cuánto soporte?")
+        charts.render_botanical_distribution(plants)
     with tab_targets:
+        st.caption("¿Sobre qué proteínas se ha medido, y con qué potencia (una marca por medición)?")
         charts.render_target_dotplot(activities)
+    with tab_strength:
+        st.caption("¿Qué blancos tienen el soporte experimental más fuerte?")
+        charts.render_target_evidence_bubble(activities)
     with tab_paths:
+        st.caption("¿Qué rutas están sobre-representadas entre sus blancos medidos?")
         charts.render_pathway_bar_chart(pathways, activities=activities)
+
+    from app.core import evidence as _ev
+    disclaimers.render_evidence_legend([
+        _ev.EvidenceCategory.REPORTED_OCCURRENCE,
+        _ev.EvidenceCategory.MEASURED_BIOACTIVITY,
+        _ev.EvidenceCategory.STATISTICAL_ENRICHMENT,
+    ])
 
     # Raw tables in a collapsed "Ver datos" expander (design decision 6)
     with st.expander("📄 Ver datos (tablas completas)", expanded=False):

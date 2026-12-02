@@ -156,6 +156,10 @@ El aplicativo cuenta con tres pestañas especializadas orientadas a facilitar la
 - **Entrada amigable con autocompletado:** Acepta nombres científicos en latín con o sin autoría botánica (ej. *"Curcuma longa L."*, *"Curcuma domestica"*), variantes con errores tipográficos y nombres vernáculos en español e inglés. Las sugerencias muestran familia y número de compuestos disponibles.
 - **Tarjeta taxonómica de confirmación:** Presenta el nombre científico aceptado, familia y nombres comunes. (No se muestran fotografías: las URLs fijas anteriores podían corresponder a otra especie; una futura versión puede traerlas de GBIF en tiempo de ejecución con atribución.)
 - **Estados vacíos honestos:** nombre no reconocido; planta reconocida pero sin compuestos en el índice (Puntaje 0 y el recordatorio "sin datos no significa sin efecto"); o compuestos hallados sin coincidencia en ChEMBL.
+- **Perfil de cobertura de evidencia:** los 5 componentes (A–E) se muestran como barras de progreso con su numerador y denominador reales (p. ej. "12/40 compuestos con medición") y una pregunta en lenguaje llano que cada uno responde, para que el puntaje sea interpretable y no decorativo.
+- **Puntaje provisional y cobertura de análisis:** la bioactividad se analiza para los compuestos mejor referenciados hasta un límite (200); si el límite se alcanza, el puntaje se marca **provisional** y se indica cuántos compuestos de cuántos se analizaron. El componente E distingue mediciones repetidas de publicaciones independientes cuando ChEMBL aporta esa procedencia.
+
+> **Rendimiento.** La bioactividad se consulta en bloque (`molecule_chembl_id__in`, lotes de 25 en paralelo) y las coincidencias estructurales se baten también en paralelo, con caché en disco. La primera consulta de una planta nueva tardó ~26 s en pruebas (antes ~58 s); una segunda consulta de la misma planta es casi instantánea.
 - **Embudo de datos interactivo:** Muestra la reducción progresiva desde registros crudos hasta vías enriquecidas.
 - **Tabla de metabolitos secundarios:** Ordenada por número de referencias bibliográficas de soporte, indicando coincidencia en ChEMBL, propiedades de similitud farmacológica (Regla de Lipinski, QED) y número de blancos proteicos.
 - **Grafo de red tripartito:** Visualización interactiva Planta $\to$ Moléculas $\to$ Blancos Proteicos con detección de dominancia.
@@ -164,7 +168,8 @@ El aplicativo cuenta con tres pestañas especializadas orientadas a facilitar la
 
 ### Modo 2: Búsqueda por Molécula (Fitoquímica Inversa)
 - **Autodetección inteligente de formato:** Reconoce nombre o sinónimo, estructura SMILES (**validada y convertida a InChIKey con RDKit**), InChIKey completa (`VFLDPWHFBUODDF-FCXRPNKRSA-N`), esqueleto de primer bloque (`VFLDPWHFBUODDF`) o identificador ChEMBL (`CHEMBL140`). Las estructuras SMILES ahora sí se resuelven (antes se detectaban pero no se convertían).
-- **Visualizaciones primero, tablas después:** gráficos de plantas fuente, de potencia por blanco (una marca por medición, sin promediar réplicas) y de rutas; las tablas completas quedan en un desplegable "Ver datos".
+- **Visualizaciones primero, tablas después:** gráficos de plantas fuente, de potencia por blanco (una marca por medición, sin promediar réplicas; IC50 y Ki distinguibles; relaciones censuradas y valores sin pChEMBL mostrados aparte) y de rutas; las tablas completas quedan en un desplegable "Ver datos".
+- **Estructura 2D siempre que exista:** se dibuja con RDKit (PNG, sin sanitización de HTML). Si se busca por ChEMBL ID o InChIKey, el SMILES se recupera de ChEMBL para poder dibujar la estructura.
 - **Renderizado estructural 2D:** Dibuja el diagrama químico vectorial nítido (SVG) mediante RDKit.
 - **Especies vegetales que la contienen:** Consulta reversa en LOTUS y COCONUT agrupando por variantes estereoquímicas.
 - **Perfil de afinidad proteica y rutas:** Lista de dianas humanas con mediciones normalizadas y vías de Reactome vinculadas.
@@ -254,6 +259,11 @@ Uno de los pilares metodológicos del proyecto es no ocultar las limitaciones in
    Para resolver redundancias y rescatar variantes estereoquímicas o tautoméricas entre LOTUS y ChEMBL, la búsqueda agrupa estructuras por los primeros 14 caracteres del InChIKey. El usuario es notificado de que esta agrupación consolida enantiómeros y estereoisómeros.
 6. **Nombres de rutas en español (traducción asistida):**
    Reactome publica los nombres solo en inglés y R2 prohíbe servicios externos en tiempo de ejecución, por lo que la traducción se genera en tiempo de construcción (`scripts/build_pathways_es.py` → `data/pathways_es.json`) y se marca como "traducción asistida". El nombre original en inglés y el `stId` se conservan y aparecen en el detalle y en las exportaciones. El sesgo del panel de anhidrasa carbónica se detecta por `stId` (R-HSA-1475029), de modo que la alerta sigue funcionando tras traducir.
+7. **Modelo de procedencia de la evidencia (`app/core/evidence.py`):**
+   Cada relación mostrada se clasifica en una **categoría de evidencia** y se rastrea a su fuente: *ocurrencia reportada* (LOTUS/COCONUT), *bioactividad medida* (ChEMBL), *pertenencia a ruta* (Reactome), *enriquecimiento estadístico* (Reactome ORA) y *relación derivada de varios pasos*. Una **leyenda** en cada pestaña explica qué significa cada tipo. Regla central: una planta **nunca** se presenta como si actuara directamente sobre una ruta; el vínculo planta↔ruta es una inferencia (planta → metabolito → proteína medida → participante de ruta) y se etiqueta como tal. Membresía en Reactome y medición en ChEMBL se muestran como **dos capas de evidencia distintas**.
+
+### Comprensible para cualquier persona
+La portada incluye un desplegable *"¿Qué es esto y cómo se usa?"* en lenguaje llano; cada visualización lleva una pregunta corta que indica qué responde, y el puntaje se muestra como un **perfil de barras** con numerador/denominador reales. El objetivo es que tanto alguien sin formación como un especialista puedan leer los resultados sin malinterpretarlos.
 
 ---
 

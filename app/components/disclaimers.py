@@ -82,3 +82,24 @@ def render_stereoisomer_notice() -> None:
         "variantes estereoquímicas y enantiómeros a través de los primeros 14 caracteres del InChIKey "
         "(conectividad del esqueleto molecular)."
     )
+
+
+def render_evidence_legend(categories: Optional[list[Any]] = None, expanded: bool = False) -> None:
+    """Renders the evidence-category legend (reviewer 5C).
+
+    Makes explicit that a reported occurrence, a measured bioactivity, pathway
+    membership, statistical enrichment and a derived multi-step link are different kinds
+    of evidence, so nothing on screen is read as stronger than it is. Pass the subset of
+    categories actually shown on the current screen.
+    """
+    from app.core import evidence as ev
+
+    rows = ev.build_legend(categories)
+    with st.expander("ℹ️ ¿Cómo leer la evidencia? (tipos y fuentes)", expanded=expanded):
+        for r in rows:
+            st.markdown(f"**{r['icon']} {r['label']}** — {r['meaning']}")
+        st.caption(
+            "Cada relación mostrada se puede rastrear a su fuente original "
+            "(LOTUS, COCONUT, ChEMBL, Reactome, GBIF). Una ruta vinculada a una planta es "
+            "siempre una inferencia de varios pasos, no una medición directa."
+        )

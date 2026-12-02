@@ -210,6 +210,34 @@ def _preload_pilot_data() -> None:
 _preload_pilot_data()
 
 
+def _tokenize(text: str) -> list[str]:
+    """Lowercase, accent-strip and split text into word tokens for relevance matching."""
+    import re as _re
+
+    if not text:
+        return []
+    trans = str.maketrans("áéíóúüñ", "aeiouun")
+    norm = text.lower().translate(trans)
+    norm = "".join(c for c in unicodedata.normalize("NFD", norm) if unicodedata.category(c) != "Mn")
+    return [t for t in _re.split(r"[^a-z0-9]+", norm) if t]
+
+
+def _strip_html(text: str) -> str:
+    """Removes HTML tags and decodes entities from a Reactome search result name.
+
+    The ContentService wraps the matched term in markup (e.g.
+    ``<span class="highlighting">Apoptosis</span>``). Leaving it in breaks both the
+    relevance filter and the UI display, so strip all tags and collapse whitespace.
+    """
+    import html as _html
+    import re as _re
+
+    if not text:
+        return ""
+    no_tags = _re.sub(r"<[^>]+>", "", text)
+    return _re.sub(r"\s+", " ", _html.unescape(no_tags)).strip()
+
+
 def normalize_keyword(query: str) -> str:
     """Translates natural language Spanish keywords to Reactome English pathway terminology."""
     q = query.strip()
@@ -371,7 +399,8 @@ def search_pathways_by_keyword(
         return []
 
     translated = normalize_keyword(q)
-    cache_key = f"reactome:keyword:{translated.lower()}:{species}"
+    # v2 cache namespace: invalidates pre-fix entries that stored names with HTML tags.
+    cache_key = f"reactome:keyword:v2:{translated.lower()}:{species}"
 
     if use_cache:
         cached = _get_from_cache(cache_key, db_path=db_path)
@@ -397,16 +426,13 @@ def search_pathways_by_keyword(
                         st_id = entry_item.get("stId")
                         name = entry_item.get("name")
                         if st_id and name:
-                            # Strip HTML formatting tags if present in Reactome name
-                            clean_name = name.replace("<b>", "").replace("</b>", "")
-                            results.append({"stId": st_id, "name": clean_name})
+                            results.append({"stId": st_id, "name": _strip_html(name)})
                     # Also check direct entries
                     st_id = entry.get("stId")
                     name = entry.get("name")
                     if st_id and name:
-                        clean_name = name.replace("<b>", "").replace("</b>", "")
                         if not any(r["stId"] == st_id for r in results):
-                            results.append({"stId": st_id, "name": clean_name})
+                            results.append({"stId": st_id, "name": _strip_html(name)})
     except urllib.error.HTTPError as he:
         # Reactome ContentService returns 404 Not Found when query matches nothing
         if he.code == 404:
@@ -569,15 +595,16 @@ def search_pathways(keyword: str) -> dict[str, Any]:
         return {"pathways": [], "near_matches": []}
 
     results = search_pathways_by_keyword(q)
-    translated = normalize_keyword(q).lower()
+    translated = normalize_keyword(q)
 
     # Keep only pathways whose name shares a whole word with the (translated) query,
-    # so fuzzy stem matches like 'migraña' -> 'migration' are rejected.
-    query_words = {w for w in translated.replace("-", " ").split() if len(w) >= 4}
+    # so fuzzy stem matches like 'migraña' -> 'migration' are rejected while real
+    # matches like 'apoptosis', 'cell cycle' or 'dna repair' are kept.
+    query_words = {w for w in _tokenize(translated) if len(w) >= 3}
     strong: list[dict[str, Any]] = []
     weak: list[dict[str, Any]] = []
     for p in results:
-        name_words = {w.lower() for w in p.get("name", "").replace("-", " ").split()}
+        name_words = set(_tokenize(p.get("name", "")))
         if query_words & name_words:
             strong.append(p)
         else:

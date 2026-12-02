@@ -50,6 +50,7 @@ def calculate_data_coverage_score(
     compounds: list[dict[str, Any]],
     activities: list[dict[str, Any]],
     reactome_data: Optional[dict[str, Any]] = None,
+    analysis_coverage: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Calculates the Data Coverage Score and its 5 components according to authoritative formula.
 
@@ -77,7 +78,12 @@ def calculate_data_coverage_score(
             "E": 0.0,
             "total_structures": 0,
             "matched_count": 0,
+            "targets_with_measurements": 0,
+            "replicated_target_count": 0,
+            "e_basis": "mediciones",
             "target_count": 0,
+            "analysis_coverage": {"matched": 0, "analysed": 0, "capped": False},
+            "provisional": False,
             "dominance": {
                 "top_compound": None,
                 "target_count": 0,
@@ -142,15 +148,34 @@ def calculate_data_coverage_score(
         D = 0.0
 
     # 5. Component E: Depth of evidence (targets with >= 2 measurement rows)
+    # Component E: depth of evidence. We count a target as "repeated" when it has >= 2
+    # measurement rows. NOTE (scientific qualification): measurement rows are NOT the same
+    # as independent publications; when document provenance (document_chembl_id) is present
+    # we also compute document-level replication and expose it, so the UI can state which
+    # one it means rather than overclaiming "independent replication".
+    e_measurement_based = True
     if n_targets > 0:
         target_row_counts: dict[str, int] = {}
+        target_doc_sets: dict[str, set[str]] = {}
+        any_docs = False
         for a in activities:
             u = a.get("uniprot")
-            if u:
-                target_row_counts[u] = target_row_counts.get(u, 0) + 1
-        replicated_targets = sum(1 for cnt in target_row_counts.values() if cnt >= 2)
+            if not u:
+                continue
+            target_row_counts[u] = target_row_counts.get(u, 0) + 1
+            doc = a.get("document_chembl_id") or a.get("document")
+            if doc:
+                any_docs = True
+                target_doc_sets.setdefault(u, set()).add(doc)
+        if any_docs:
+            # Prefer independent-publication replication when provenance is available.
+            replicated_targets = sum(1 for u in target_row_counts if len(target_doc_sets.get(u, ())) >= 2)
+            e_measurement_based = False
+        else:
+            replicated_targets = sum(1 for cnt in target_row_counts.values() if cnt >= 2)
         E = replicated_targets / n_targets
     else:
+        replicated_targets = 0
         E = 0.0
 
     # Final Linear Score
@@ -218,6 +243,12 @@ def calculate_data_coverage_score(
             f"con afinidad sub-nanomolar (pChEMBL >= 9.0). Consulte la fuente bibliográfica del ensayo."
         )
 
+    # Analysis coverage: when the activity fetch was capped, C/E reflect only the
+    # analysed compounds, so the score is a provisional lower bound. Expose this so the
+    # UI can show the real numerator/denominator and a "provisional" flag.
+    cov = analysis_coverage or {}
+    provisional = bool(cov.get("capped"))
+
     return {
         "score": final_score,
         "A": round(A, 4),
@@ -227,7 +258,16 @@ def calculate_data_coverage_score(
         "E": round(E, 4),
         "total_structures": total_structures,
         "matched_count": len(matched_compounds),
+        "targets_with_measurements": len(compounds_with_targets),
+        "replicated_target_count": replicated_targets,
+        "e_basis": "publicaciones" if not e_measurement_based else "mediciones",
         "target_count": n_targets,
+        "analysis_coverage": {
+            "matched": cov.get("matched", len(matched_compounds)),
+            "analysed": cov.get("analysed", len(matched_compounds)),
+            "capped": provisional,
+        },
+        "provisional": provisional,
         "dominance": {
             "top_compound": top_mol,
             "target_count": top_count,
