@@ -24,6 +24,17 @@ MIN_CHARS = 2
 MAX_SUGGESTIONS = 10
 
 
+def _apply_suggestion(state_key: str, value: str) -> None:
+    """on_click callback: set the widget-bound key BEFORE the next widget instantiation.
+
+    Callbacks run before widgets are re-instantiated on the following rerun, so this is
+    the only safe place to write a widget-bound key (Streamlit >= 1.40 raises
+    StreamlitWidgetAlreadyInstantiatedError otherwise). Streamlit reruns automatically
+    after a callback, so NO st.rerun() is called here.
+    """
+    st.session_state[state_key] = value
+
+
 def search_input(
     *,
     label: str,
@@ -38,6 +49,10 @@ def search_input(
     The committed query is whatever is in ``st.session_state[state_key]`` after the
     user types or clicks a suggestion. Suggestions appear only while the box has at
     least ``MIN_CHARS`` characters and the value is not already an exact suggestion.
+
+    Selection is handled with an ``on_click`` callback (``_apply_suggestion``) bound via
+    ``args=(...)`` so the widget-bound key is updated in the callback (which runs before
+    widget instantiation) and each button carries its own value (no late-binding bug).
     """
     if state_key not in st.session_state:
         st.session_state[state_key] = ""
@@ -67,8 +82,12 @@ def search_input(
         if suggestions and query not in suggestion_values:
             st.caption("Sugerencias del índice (seleccione una):")
             for idx, (sug_label, sug_value) in enumerate(suggestions):
-                if st.button(sug_label, key=f"{state_key}_sug_{idx}", width="stretch"):
-                    st.session_state[state_key] = sug_value
-                    st.rerun()
+                st.button(
+                    sug_label,
+                    key=f"{state_key}_sug_{idx}",
+                    width="stretch",
+                    on_click=_apply_suggestion,
+                    args=(state_key, sug_value),
+                )
 
     return query

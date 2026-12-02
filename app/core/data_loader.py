@@ -252,6 +252,52 @@ def get_compound_plants(
     return [dict(row) for row in cur.fetchall()]
 
 
+def get_plants_for_blocks(
+    inchikey_blocks: list[str],
+    conn: Optional[sqlite3.Connection] = None,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> dict[str, list[dict[str, Any]]]:
+    """Bulk reverse lookup: map many InChIKey first-blocks to their source plants.
+
+    Resolves the whole batch in ONE indexed query against ``occurrences`` (over the
+    entire local plant index, not just one species), instead of N separate queries.
+    Returns {block1: [plant_row, ...]} for blocks that have at least one occurrence.
+    """
+    blocks = sorted({b.strip().upper().split("-")[0] for b in inchikey_blocks if b and b.strip()})
+    if not blocks:
+        return {}
+
+    if conn is None:
+        conn = get_connection(db_path)
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    cur = conn.cursor()
+    # Chunk to stay well under SQLite's variable limit.
+    for i in range(0, len(blocks), 400):
+        chunk = blocks[i : i + 400]
+        placeholders = ",".join("?" * len(chunk))
+        cur.execute(
+            f"""
+            SELECT DISTINCT o.inchikey_block1,
+                            org.canonical_name,
+                            org.family,
+                            o.inchikey,
+                            o.reference_count AS n_refs,
+                            o.reference_count,
+                            o.source_db
+            FROM occurrences o
+            JOIN organisms org ON o.organism_id = org.organism_id
+            WHERE o.inchikey_block1 IN ({placeholders})
+            ORDER BY o.reference_count DESC
+            """,
+            chunk,
+        )
+        for row in cur.fetchall():
+            d = dict(row)
+            out.setdefault(d["inchikey_block1"], []).append(d)
+    return out
+
+
 def search_plants_autocomplete(
     query: str,
     limit: int = 10,
