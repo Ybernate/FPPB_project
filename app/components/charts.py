@@ -836,3 +836,87 @@ def render_botanical_distribution(plants: list[dict[str, Any]], max_plants: int 
         "Registros de ocurrencia, referencias de soporte, especies distintas y base fuente "
         "son medidas diferentes y no deben confundirse."
     )
+
+
+def render_pathway_evidence_detail(
+    pathways: list[dict[str, Any]],
+    activities: list[dict[str, Any]],
+) -> None:
+    """Per-pathway evidence explorer (reviewer D.2): which proteins and molecules
+    contribute to a chosen enriched pathway, showing the two evidence layers separately.
+
+    Uses a selectbox (robust and testable) rather than chart click events. Pathway
+    membership (Reactome) and measured molecules (ChEMBL) are presented as distinct
+    layers, never implying a molecule regulates the whole pathway.
+    """
+    from app.core import reactome_client
+
+    if not pathways:
+        return
+
+    options = {}
+    for p in pathways:
+        st_id = p.get("stId") or p.get("id") or ""
+        es = reactome_client.translate_pathway_name(p.get("name", ""), st_id=st_id)
+        options[f"{es} · {st_id}"] = p
+
+    choice = st.selectbox(
+        "Explorar una ruta en detalle:",
+        list(options.keys()),
+        key="pathway_detail_select",
+    )
+    p = options.get(choice)
+    if not p:
+        return
+
+    st_id = p.get("stId") or p.get("id") or ""
+    en = p.get("name", "")
+    es = reactome_client.translate_pathway_name(en, st_id=st_id)
+    found = p.get("entities_found", 0)
+    total = p.get("entities_total", 0)
+    fdr = p.get("fdr", 1.0)
+    url = f"https://reactome.org/content/detail/{st_id}" if st_id else None
+
+    st.markdown(
+        f"**{es}**  \n"
+        f"<span style='color:#6B7280'>{en} · "
+        + (f"[{st_id}]({url})" if url else st_id)
+        + f" · FDR {float(fdr):.2e} · cobertura {found}/{total}</span>",
+        unsafe_allow_html=True,
+    )
+
+    participants = set(p.get("participants") or [])
+    measured = [a for a in activities if a.get("uniprot") in participants] if participants else []
+
+    col_prot, col_mol = st.columns(2)
+    with col_prot:
+        st.markdown("**🧩 Proteínas de la ruta (Reactome)**")
+        if participants:
+            measured_u = {a.get("uniprot") for a in measured}
+            lines = []
+            for u in sorted(participants)[:20]:
+                mark = "✔ medida" if u in measured_u else "— sin medición"
+                lines.append(f"- `{u}` {mark}")
+            st.markdown("\n".join(lines) + ("\n- …" if len(participants) > 20 else ""))
+            st.caption("Pertenencia curada por Reactome. '✔ medida' = también tiene datos en ChEMBL.")
+        else:
+            st.caption("Participantes no disponibles para esta ruta.")
+    with col_mol:
+        st.markdown("**🎯 Moléculas medidas sobre esas proteínas (ChEMBL)**")
+        if measured:
+            best: dict[str, tuple[float, int]] = {}
+            for a in measured:
+                mol = a.get("chembl_mol")
+                try:
+                    pv = float(a.get("pchembl")) if a.get("pchembl") is not None else None
+                except (TypeError, ValueError):
+                    pv = None
+                if not mol:
+                    continue
+                cur_best, cur_n = best.get(mol, (0.0, 0))
+                best[mol] = (max(cur_best, pv or 0.0), cur_n + 1)
+            for mol, (bp, n) in sorted(best.items(), key=lambda kv: kv[1][0], reverse=True)[:15]:
+                st.markdown(f"- `{mol}` · pChEMBL máx {bp:.1f} · {n} medición(es)")
+            st.caption("Medición cuantitativa de ChEMBL. No implica que regulen la ruta completa.")
+        else:
+            st.caption("Ninguna molécula del conjunto se midió sobre proteínas de esta ruta.")

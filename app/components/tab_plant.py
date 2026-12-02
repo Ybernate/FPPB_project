@@ -76,6 +76,20 @@ def _load_plant_data(canonical_name: str) -> tuple[list[dict], list[dict], dict,
     uniprot_ids = sorted({a.get("uniprot") for a in all_activities if a.get("uniprot")})
     reactome_data = reactome_client.get_pathway_enrichment(uniprot_ids, page_size=15)
 
+    # Attach participant lists (cached) to the top pathways so the per-pathway evidence
+    # explorer can show which measured proteins belong to each (reviewer D.2). Bounded to
+    # the top few to keep it cheap; intersected with the analysed UniProt set.
+    measured_set = set(uniprot_ids)
+    for p in reactome_data.get("pathways", [])[:8]:
+        st_id = p.get("stId") or p.get("id")
+        if st_id and "participants" not in p:
+            try:
+                parts = reactome_client.get_pathway_participants(st_id)
+            except Exception:
+                parts = []
+            # Keep participants that we actually measured, plus a few others for context.
+            p["participants"] = sorted(set(parts) & measured_set) or parts[:20]
+
     # Tell the scorer how much of the matched chemistry was actually analysed so the
     # coverage components (B/C) are computed over the analysed set and the score can be
     # flagged provisional when the cap bit (addresses the 60-compound bias concern).
@@ -203,6 +217,9 @@ def render_plant_tab() -> None:
     with tab_paths:
         st.caption("¿Qué rutas biológicas están sobre-representadas entre los blancos medidos?")
         charts.render_pathway_bar_chart(pathways, activities=activities)
+        if pathways:
+            with st.expander("🔎 Explorar una ruta: proteínas y moléculas que contribuyen", expanded=False):
+                charts.render_pathway_evidence_detail(pathways, activities)
 
     # Evidence-category legend so every reader knows how to read each relationship.
     from app.core import evidence as _ev

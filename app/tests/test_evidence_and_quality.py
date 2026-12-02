@@ -12,6 +12,16 @@ from app.core import data_loader, evidence
 from app.components import charts, chem_render
 
 
+class _Ctx:
+    """Minimal context-manager stub for st.columns/st.expander in headless tests."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Evidence-provenance model (reviewer 5A/5B/5C)
 # ---------------------------------------------------------------------------
@@ -127,6 +137,27 @@ class TestChartsEdgeCases:
         charts.render_enrichment_bubble([])
         charts.render_evidence_quality([])
         charts.render_botanical_distribution([])
+        charts.render_pathway_evidence_detail([], [])
+
+    def test_pathway_evidence_detail_runs(self, monkeypatch):
+        """The per-pathway explorer populates protein/molecule layers without crashing."""
+        import streamlit as st
+
+        for name in ["info", "caption", "plotly_chart", "markdown", "subheader"]:
+            monkeypatch.setattr(st, name, lambda *a, **k: None, raising=False)
+        monkeypatch.setattr(st, "columns", lambda *a, **k: (_Ctx(), _Ctx()), raising=False)
+        monkeypatch.setattr(st, "selectbox", lambda label, opts, **k: opts[0], raising=False)
+
+        pathways = [{
+            "stId": "R-HSA-1475029", "name": "Reversible hydration of carbon dioxide",
+            "entities_found": 2, "entities_total": 12, "fdr": 1e-5,
+            "participants": ["P00915", "P00918"],
+        }]
+        activities = [
+            {"uniprot": "P00915", "chembl_mol": "CHEMBL140", "pchembl": 6.5},
+            {"uniprot": "P00918", "chembl_mol": "CHEMBL140", "pchembl": 7.1},
+        ]
+        charts.render_pathway_evidence_detail(pathways, activities)
 
     def test_references_not_called_abundance(self):
         """Guard: the phytochemical composition must not mislabel references as abundance."""
