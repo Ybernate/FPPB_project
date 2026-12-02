@@ -969,7 +969,55 @@ def verify_database_integrity(conn: sqlite3.Connection, strict_full: bool = Fals
                 f"got {sum_lotus_refs}"
             )
 
+    # Occurrence integrity audit (reviewer section 6): duplicate occurrences, missing
+    # source attribution, reference-aggregation consistency, orphan occurrences.
+    occ = _audit_occurrence_integrity(conn)
+    print("-" * 60)
+    print(f"Duplicate occurrence groups: {occ['duplicate_occurrence_groups']}")
+    print(f"Occurrences missing source:  {occ['occurrences_missing_source']}")
+    print(f"Reference-aggregation errors:{occ['reference_aggregation_violations']}")
+    print(f"Orphan occurrences:          {occ['orphan_occurrences']}")
+    print("=" * 60 + "\n")
+    assert occ["duplicate_occurrence_groups"] == 0, f"Duplicate occurrences: {occ['duplicate_sample']}"
+    assert occ["occurrences_missing_source"] == 0, "Every occurrence must carry a source_db."
+    assert occ["reference_aggregation_violations"] == 0, occ["reference_violation_sample"]
+    assert occ["orphan_occurrences"] == 0, "Occurrences must reference an existing compound."
+    stats["occurrence_integrity"] = occ
+
     return stats
+
+
+def _audit_occurrence_integrity(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Build-time occurrence audit (mirrors app.core.data_loader.validate_occurrences).
+
+    Kept self-contained in the script so prepare_data has no dependency on the app
+    package, but checks the same four invariants.
+    """
+    cur = conn.cursor()
+    dup = cur.execute(
+        "SELECT organism_id, inchikey, COUNT(*) n FROM occurrences "
+        "GROUP BY organism_id, inchikey HAVING COUNT(*) > 1"
+    ).fetchall()
+    missing_source = cur.execute(
+        "SELECT COUNT(*) FROM occurrences WHERE source_db IS NULL OR TRIM(source_db) = ''"
+    ).fetchone()[0]
+    bad_refs = cur.execute(
+        "SELECT id, reference_count, lotus_ref_count, coconut_ref_count FROM occurrences "
+        "WHERE reference_count < COALESCE(lotus_ref_count,0) "
+        "OR reference_count < COALESCE(coconut_ref_count,0) LIMIT 20"
+    ).fetchall()
+    orphan = cur.execute(
+        "SELECT COUNT(*) FROM occurrences o LEFT JOIN compounds c ON o.inchikey=c.inchikey "
+        "WHERE c.inchikey IS NULL"
+    ).fetchone()[0]
+    return {
+        "duplicate_occurrence_groups": len(dup),
+        "duplicate_sample": [tuple(r) for r in dup[:10]],
+        "occurrences_missing_source": int(missing_source),
+        "reference_aggregation_violations": len(bad_refs),
+        "reference_violation_sample": [tuple(r) for r in bad_refs],
+        "orphan_occurrences": int(orphan),
+    }
 
 
 LOTUS_DUMP_FILENAME = "260413_frozen_metadata.csv.gz"
