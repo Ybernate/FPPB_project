@@ -181,21 +181,38 @@ def render_plant_tab() -> None:
             "humana medida en ChEMBL todavía. El puntaje refleja esa cobertura parcial."
         )
 
-    # Interactive charts (R5)
+    # Interactive charts (R5). Each tab answers one scientific question (reviewer §4A).
     st.markdown("---")
     st.subheader("Visualizaciones Interactivas")
 
-    tab_funnel, tab_net, tab_paths = st.tabs([
+    tab_funnel, tab_comp, tab_net, tab_paths = st.tabs([
         "🌪️ Embudo de Evidencia",
+        "🧪 Composición Fitoquímica",
         "🕸️ Red Planta–Moléculas–Dianas",
         "📊 Rutas Biológicas Reactome",
     ])
     with tab_funnel:
+        st.caption("¿Dónde se pierde información al pasar de la planta a lo medido?")
         charts.render_data_funnel(compounds, activities, reactome_data)
+    with tab_comp:
+        st.caption("¿Qué compuestos dominan la evidencia fitoquímica reportada?")
+        charts.render_phytochemical_composition(compounds)
     with tab_net:
+        st.caption("¿Qué compuestos aportan la cobertura de blancos proteicos?")
         charts.render_tripartite_network(canonical_name, compounds, activities)
     with tab_paths:
+        st.caption("¿Qué rutas biológicas están sobre-representadas entre los blancos medidos?")
         charts.render_pathway_bar_chart(pathways, activities=activities)
+
+    # Evidence-category legend so every reader knows how to read each relationship.
+    from app.core import evidence as _ev
+    disclaimers.render_evidence_legend([
+        _ev.EvidenceCategory.REPORTED_OCCURRENCE,
+        _ev.EvidenceCategory.MEASURED_BIOACTIVITY,
+        _ev.EvidenceCategory.PATHWAY_MEMBERSHIP,
+        _ev.EvidenceCategory.STATISTICAL_ENRICHMENT,
+        _ev.EvidenceCategory.DERIVED_MULTISTEP,
+    ])
 
     # Compounds table (R3)
     st.markdown("---")

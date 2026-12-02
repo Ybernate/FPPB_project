@@ -567,3 +567,272 @@ def render_ranked_plant_bar(plant_potency: dict[str, int], max_plants: int = 15)
         margin={"l": 20, "r": 20, "t": 40, "b": 40}, height=max(300, 22 * len(names) + 100),
     )
     st.plotly_chart(fig)
+
+
+def render_phytochemical_composition(
+    compounds: list[dict[str, Any]], max_compounds: int = 20
+) -> None:
+    """Ranked bar of reported compounds by supporting references (reviewer A.2).
+
+    Answers: which compounds dominate the REPORTED phytochemical evidence. The x-axis is
+    the number of supporting references — explicitly NOT abundance or concentration;
+    literature frequency says nothing about how much of a metabolite the plant contains.
+    """
+    if not compounds:
+        st.info("No hay compuestos reportados para esta planta.")
+        return
+
+    def _refs(c: dict[str, Any]) -> int:
+        try:
+            return int(c.get("n_refs") or c.get("reference_count", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    ranked = sorted(compounds, key=_refs, reverse=True)[:max_compounds]
+    names = [(c.get("name") or c.get("nombre") or c.get("inchikey_block1") or "?") for c in reversed(ranked)]
+    refs = [_refs(c) for c in reversed(ranked)]
+    hover = []
+    for c in reversed(ranked):
+        src = str(c.get("source_db", "LOTUS"))
+        hover.append(
+            f"<b>{c.get('name') or c.get('inchikey_block1')}</b>"
+            f"<br>InChIKey: {c.get('inchikey', '')}"
+            f"<br>Referencias: {_refs(c)}"
+            f"<br>Fuente: {src}"
+            f"<br>ChEMBL: {c.get('chembl_id') or 'sin coincidencia'}"
+        )
+
+    fig = go.Figure(go.Bar(
+        x=refs, y=names, orientation="h",
+        marker={"color": "#2D6A4F", "line": {"width": 1, "color": "#D9E2D5"}},
+        hovertext=hover, hoverinfo="text",
+    ))
+    fig.update_layout(
+        title={"text": "<b>Composición fitoquímica reportada (por referencias)</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title="Número de referencias que reportan el compuesto",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 20, "t": 40, "b": 40}, height=max(320, 20 * len(names) + 120),
+    )
+    st.plotly_chart(fig)
+    st.caption(
+        "El eje mide cuántas publicaciones reportan el compuesto, **no** su abundancia ni "
+        "concentración en la planta."
+    )
+
+
+def render_target_evidence_bubble(activities: list[dict[str, Any]], max_targets: int = 25) -> None:
+    """Bubble chart: best pChEMBL vs target, bubble size = independent measurements.
+
+    Answers (reviewer B.3): which targets have the strongest experimental support —
+    distinguishing one very potent measurement from many supporting measurements. Uses
+    distinct ChEMBL documents as the size when provenance exists, else measurement rows.
+    """
+    if not activities:
+        st.info("No hay mediciones de bioactividad para graficar.")
+        return
+
+    by_target: dict[str, dict[str, Any]] = {}
+    for a in activities:
+        t = a.get("target") or a.get("target_pref_name") or a.get("uniprot")
+        if not t:
+            continue
+        try:
+            p = float(a.get("pchembl")) if a.get("pchembl") is not None else None
+        except (TypeError, ValueError):
+            p = None
+        d = by_target.setdefault(t, {"best": None, "rows": 0, "docs": set(), "types": set()})
+        d["rows"] += 1
+        if a.get("document_chembl_id"):
+            d["docs"].add(a["document_chembl_id"])
+        if a.get("tipo") or a.get("standard_type"):
+            d["types"].add(a.get("tipo") or a.get("standard_type"))
+        if p is not None:
+            d["best"] = p if d["best"] is None else max(d["best"], p)
+
+    rows = [(t, v) for t, v in by_target.items() if v["best"] is not None]
+    if not rows:
+        st.info("Ninguna medición tiene pChEMBL para ubicar en el gráfico.")
+        return
+    rows.sort(key=lambda kv: kv[1]["best"])
+    rows = rows[-max_targets:]
+
+    xs, ys, sizes, hover = [], [], [], []
+    for t, v in rows:
+        support = len(v["docs"]) if v["docs"] else v["rows"]
+        support_kind = "publicaciones" if v["docs"] else "mediciones"
+        xs.append(v["best"]); ys.append(t)
+        sizes.append(max(8, min(44, 8 + support * 6)))
+        hover.append(
+            f"<b>{t}</b><br>Mejor pChEMBL: {v['best']:.2f}"
+            f"<br>Soporte: {support} {support_kind}"
+            f"<br>Ensayos: {', '.join(sorted(v['types'])) or 'n/d'}"
+        )
+
+    fig = go.Figure(go.Scatter(
+        x=xs, y=ys, mode="markers",
+        marker={"size": sizes, "color": "#0072B2", "opacity": 0.65,
+                "line": {"width": 1, "color": "#FFFFFF"}},
+        hovertext=hover, hoverinfo="text",
+    ))
+    fig.add_vline(x=6.0, line_dash="dash", line_color="#D55E00",
+                  annotation_text="pChEMBL 6", annotation_position="top")
+    fig.update_layout(
+        title={"text": "<b>Fuerza de la evidencia por blanco</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title="Mejor pChEMBL observado", yaxis_title="",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 20, "t": 40, "b": 40}, height=max(320, 20 * len(rows) + 120),
+    )
+    st.plotly_chart(fig)
+    st.caption(
+        "Posición = potencia máxima; tamaño = cuánto soporte independiente tiene el blanco. "
+        "Repetir mediciones no equivale a estudios independientes."
+    )
+
+
+def render_enrichment_bubble(
+    pathways: list[dict[str, Any]], max_pathways: int = 20
+) -> None:
+    """Enrichment bubble plot: coverage vs significance, size = entities found (reviewer D.1).
+
+    Reveals what the bar chart cannot: a pathway may be very significant yet cover few of
+    its participants (or vice versa).
+    """
+    from app.core import reactome_client
+
+    if not pathways:
+        st.info("No hay rutas enriquecidas para graficar.")
+        return
+
+    xs, ys, sizes, hover, colors = [], [], [], [], []
+    for p in pathways[:max_pathways]:
+        found = int(p.get("entities_found", 0) or 0)
+        total = int(p.get("entities_total", 0) or 0)
+        if total <= 0:
+            continue
+        coverage = found / total
+        fdr = float(p.get("fdr", 1.0) or 1.0)
+        neg_log = min(16.0, -math.log10(max(fdr, 1e-16)))
+        st_id = p.get("stId") or p.get("id") or ""
+        es = reactome_client.translate_pathway_name(p.get("name", ""), st_id=st_id)
+        xs.append(round(coverage, 3)); ys.append(round(neg_log, 2))
+        sizes.append(max(8, min(44, 6 + found * 2)))
+        colors.append("#E69F00" if reactome_client.is_ca_panel_pathway(p) else "#009E73")
+        hover.append(
+            f"<b>{es}</b> · {st_id}<br>Cobertura: {found}/{total} ({coverage:.0%})"
+            f"<br>FDR: {fdr:.2e}<br>−log₁₀FDR: {neg_log:.2f}"
+        )
+    if not xs:
+        st.info("Las rutas no traen cobertura de participantes para el gráfico de burbujas.")
+        return
+
+    fig = go.Figure(go.Scatter(
+        x=xs, y=ys, mode="markers",
+        marker={"size": sizes, "color": colors, "opacity": 0.7,
+                "line": {"width": 1, "color": "#FFFFFF"}},
+        hovertext=hover, hoverinfo="text",
+    ))
+    fig.update_layout(
+        title={"text": "<b>Enriquecimiento: cobertura vs significancia</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title="Cobertura de la ruta (proteínas medidas / participantes)",
+        yaxis_title="Significancia (−log₁₀ FDR)",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 20, "t": 40, "b": 40}, height=380,
+    )
+    st.plotly_chart(fig)
+    st.caption(
+        "Tamaño de burbuja = proteínas medidas en la ruta. El enriquecimiento no demuestra "
+        "activación, inhibición ni eficacia terapéutica."
+    )
+
+
+def render_evidence_quality(activities: list[dict[str, Any]]) -> None:
+    """Breaks down the measurements supporting a target/process (reviewer C.3).
+
+    Shows how much evidence actually supports the result: IC50 vs Ki, exact vs censored
+    relations, pChEMBL availability, and distinct supporting publications when known.
+    """
+    if not activities:
+        st.info("No hay mediciones para describir la calidad de la evidencia.")
+        return
+
+    n = len(activities)
+    ic50 = sum(1 for a in activities if (a.get("tipo") or a.get("standard_type")) == "IC50")
+    ki = sum(1 for a in activities if (a.get("tipo") or a.get("standard_type")) == "Ki")
+    exact = sum(1 for a in activities if (a.get("relacion") or a.get("standard_relation", "=")) == "=")
+    censored = n - exact
+    with_p = sum(1 for a in activities if a.get("pchembl") is not None)
+    docs = {a.get("document_chembl_id") for a in activities if a.get("document_chembl_id")}
+
+    labels = ["IC50", "Ki", "Relación exacta (=)", "Relación censurada (>,<)", "Con pChEMBL", "Sin pChEMBL"]
+    values = [ic50, ki, exact, censored, with_p, n - with_p]
+    colors = ["#0072B2", "#56B4E9", "#009E73", "#E69F00", "#2D6A4F", "#999999"]
+
+    fig = go.Figure(go.Bar(
+        x=values, y=labels, orientation="h",
+        marker={"color": colors, "line": {"width": 1, "color": "#D9E2D5"}},
+        text=values, textposition="outside",
+    ))
+    fig.update_layout(
+        title={"text": "<b>Calidad y composición de la evidencia</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title=f"Mediciones (total {n})", yaxis_title="",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 40, "t": 40, "b": 40}, height=320,
+    )
+    st.plotly_chart(fig)
+    cap = f"{n} mediciones en total. "
+    if docs:
+        cap += f"{len(docs)} publicaciones distintas (ChEMBL document). "
+    else:
+        cap += "Sin identificador de publicación en estos datos. "
+    cap += "IC50 y Ki no son intercambiables; se mantienen separados."
+    st.caption(cap)
+
+
+def render_botanical_distribution(plants: list[dict[str, Any]], max_plants: int = 15) -> None:
+    """Botanical distribution distinguishing records, references and source (reviewer B.1).
+
+    Separates the measurements that the old single-bar chart conflated: number of source
+    records vs number of supporting references, coloured by source database.
+    """
+    if not plants:
+        st.info("No se encontraron especies vegetales asociadas a este compuesto.")
+        return
+
+    def _refs(p: dict[str, Any]) -> int:
+        try:
+            return int(p.get("n_refs") or p.get("reference_count", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    ranked = sorted(plants, key=_refs, reverse=True)[:max_plants]
+    names = [p.get("canonical_name", "?") for p in reversed(ranked)]
+    refs = [_refs(p) for p in reversed(ranked)]
+    sources = [str(p.get("source_db", "LOTUS")) for p in reversed(ranked)]
+    n_species = len({p.get("canonical_name") for p in plants if p.get("canonical_name")})
+
+    palette = {"LOTUS": "#0072B2", "COCONUT": "#D55E00"}
+    colors = [palette.get(s.split(",")[0].strip(), "#009E73") for s in sources]
+
+    fig = go.Figure(go.Bar(
+        x=refs, y=names, orientation="h",
+        marker={"color": colors, "line": {"width": 1, "color": "#D9E2D5"}},
+        text=sources, textposition="outside",
+        hovertext=[f"<b>{n}</b><br>Referencias: {r}<br>Fuente: {s}" for n, r, s in zip(names, refs, sources)],
+        hoverinfo="text",
+    ))
+    fig.update_layout(
+        title={"text": f"<b>Distribución botánica — {n_species} especie(s) distinta(s)</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title="Referencias que reportan el compuesto en la especie",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 40, "t": 40, "b": 40}, height=max(320, 20 * len(names) + 120),
+    )
+    st.plotly_chart(fig)
+    st.caption(
+        "Registros de ocurrencia, referencias de soporte, especies distintas y base fuente "
+        "son medidas diferentes y no deben confundirse."
+    )

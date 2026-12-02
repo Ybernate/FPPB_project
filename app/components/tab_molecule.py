@@ -212,20 +212,34 @@ def render_molecule_tab() -> None:
     disclaimers.render_preclinical_disclaimer()
     disclaimers.render_stereoisomer_notice()
 
-    # Charts first (review V7)
+    # Charts first (review V7). Each answers one question (reviewer §4B).
     st.markdown("---")
     st.subheader("Visualizaciones")
-    tab_plants, tab_targets, tab_paths = st.tabs([
-        "🌿 Plantas Fuente",
-        "🎯 Blancos Proteicos",
+    tab_plants, tab_targets, tab_strength, tab_paths = st.tabs([
+        "🌿 Distribución Botánica",
+        "🎯 Potencia por Blanco",
+        "💪 Fuerza de Evidencia",
         "📊 Rutas Reactome",
     ])
     with tab_plants:
-        charts.render_compound_plants_bar(plants)
+        st.caption("¿En qué plantas se ha reportado esta molécula, y con cuánto soporte?")
+        charts.render_botanical_distribution(plants)
     with tab_targets:
+        st.caption("¿Sobre qué proteínas se ha medido, y con qué potencia (una marca por medición)?")
         charts.render_target_dotplot(activities)
+    with tab_strength:
+        st.caption("¿Qué blancos tienen el soporte experimental más fuerte?")
+        charts.render_target_evidence_bubble(activities)
     with tab_paths:
+        st.caption("¿Qué rutas están sobre-representadas entre sus blancos medidos?")
         charts.render_pathway_bar_chart(pathways, activities=activities)
+
+    from app.core import evidence as _ev
+    disclaimers.render_evidence_legend([
+        _ev.EvidenceCategory.REPORTED_OCCURRENCE,
+        _ev.EvidenceCategory.MEASURED_BIOACTIVITY,
+        _ev.EvidenceCategory.STATISTICAL_ENRICHMENT,
+    ])
 
     # Raw tables in a collapsed "Ver datos" expander (design decision 6)
     with st.expander("📄 Ver datos (tablas completas)", expanded=False):

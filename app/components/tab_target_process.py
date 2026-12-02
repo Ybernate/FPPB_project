@@ -174,21 +174,30 @@ def _render_protein_submode(only_plants: bool, pchembl_min: float) -> None:
     cards.render_target_evidence_card(evidence)
     disclaimers.render_preclinical_disclaimer()
 
-    # Ranked plant bars (review V8)
     st.markdown("---")
-    st.subheader(f"Plantas Fuente de Moléculas Activas ({len(plants_found)} especies)")
-    if plants_found:
-        plant_potency: dict[str, int] = {}
-        for row in molecule_rows:
-            for name in [n.strip() for n in str(row["Plantas Fuente"]).split(",")]:
-                if name and name != "Sin planta en índice":
-                    plant_potency[name] = plant_potency.get(name, 0) + 1
-        charts.render_ranked_plant_bar(plant_potency)
-    else:
-        st.info(
-            "No se hallaron plantas en el índice para las moléculas activas de esta diana. "
-            "La ausencia de datos no implica ausencia de relación biológica."
-        )
+    tab_plants, tab_potency, tab_quality = st.tabs([
+        "🌿 Plantas Fuente", "🎯 Potencia de Moléculas", "💪 Calidad de Evidencia",
+    ])
+    with tab_plants:
+        st.caption("¿Qué plantas aportan moléculas activas sobre esta proteína? (vínculo derivado)")
+        if plants_found:
+            plant_potency: dict[str, int] = {}
+            for row in molecule_rows:
+                for name in [n.strip() for n in str(row["Plantas Fuente"]).split(",")]:
+                    if name and name != "Sin planta en índice":
+                        plant_potency[name] = plant_potency.get(name, 0) + 1
+            charts.render_ranked_plant_bar(plant_potency)
+        else:
+            st.info(
+                "No se hallaron plantas en el índice para las moléculas activas de esta diana. "
+                "La ausencia de datos no implica ausencia de relación biológica."
+            )
+    with tab_potency:
+        st.caption("Potencia de cada molécula activa (una marca por medición).")
+        charts.render_target_dotplot(raw_compounds)
+    with tab_quality:
+        st.caption("¿Cuánta y qué tipo de evidencia respalda esta diana?")
+        charts.render_evidence_quality(raw_compounds)
 
     st.markdown(f"**Moléculas activas (pChEMBL ≥ {pchembl_min})**")
     if molecule_rows:
@@ -197,6 +206,13 @@ def _render_protein_submode(only_plants: bool, pchembl_min: float) -> None:
         st.dataframe(pd.DataFrame(molecule_rows), width="stretch", height=240)
     else:
         st.info(f"No se encontraron moléculas activas con pChEMBL ≥ {pchembl_min} para esta diana.")
+
+    from app.core import evidence as _ev
+    disclaimers.render_evidence_legend([
+        _ev.EvidenceCategory.MEASURED_BIOACTIVITY,
+        _ev.EvidenceCategory.REPORTED_OCCURRENCE,
+        _ev.EvidenceCategory.DERIVED_MULTISTEP,
+    ])
 
     st.markdown("---")
     st.subheader("Exportación de Datos con Identificadores Estándar")
@@ -263,6 +279,14 @@ def _render_process_submode(only_plants: bool, pchembl_min: float) -> None:
     if participants:
         st.markdown(f"`{', '.join(participants[:15])}`" + ("…" if len(participants) > 15 else ""))
 
+    # Two separate evidence layers (reviewer D.2): membership vs measurement.
+    st.info(
+        "🔗 **Dos capas de evidencia distintas.** La pertenencia a la ruta proviene de la "
+        "curación de **Reactome**; las mediciones de actividad provienen de **ChEMBL**. "
+        "Que una molécula medida toque una proteína de la ruta **no** implica que regule la "
+        "ruta completa; el vínculo planta↔ruta es una inferencia de varios pasos."
+    )
+
     # Real target -> molecule -> plant pipeline for the top pathway (review V8).
     with st.status("Cruzando participantes con bioactividad y plantas…", expanded=False) as status:
         pathway_targets = chembl_client.search_targets_by_uniprots(participants)
@@ -297,6 +321,18 @@ def _render_process_submode(only_plants: bool, pchembl_min: float) -> None:
         st.info(
             "No se hallaron plantas en el índice para las moléculas activas de esta ruta."
         )
+
+    # Evidence quality of the measurements behind this process.
+    if all_compounds:
+        with st.expander("💪 Calidad de la evidencia medida para esta ruta", expanded=False):
+            charts.render_evidence_quality(all_compounds)
+
+    from app.core import evidence as _ev
+    disclaimers.render_evidence_legend([
+        _ev.EvidenceCategory.PATHWAY_MEMBERSHIP,
+        _ev.EvidenceCategory.MEASURED_BIOACTIVITY,
+        _ev.EvidenceCategory.DERIVED_MULTISTEP,
+    ])
 
     st.markdown("---")
     st.subheader("Exportación de Datos con Identificadores Estándar")

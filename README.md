@@ -259,6 +259,11 @@ Uno de los pilares metodológicos del proyecto es no ocultar las limitaciones in
    Para resolver redundancias y rescatar variantes estereoquímicas o tautoméricas entre LOTUS y ChEMBL, la búsqueda agrupa estructuras por los primeros 14 caracteres del InChIKey. El usuario es notificado de que esta agrupación consolida enantiómeros y estereoisómeros.
 6. **Nombres de rutas en español (traducción asistida):**
    Reactome publica los nombres solo en inglés y R2 prohíbe servicios externos en tiempo de ejecución, por lo que la traducción se genera en tiempo de construcción (`scripts/build_pathways_es.py` → `data/pathways_es.json`) y se marca como "traducción asistida". El nombre original en inglés y el `stId` se conservan y aparecen en el detalle y en las exportaciones. El sesgo del panel de anhidrasa carbónica se detecta por `stId` (R-HSA-1475029), de modo que la alerta sigue funcionando tras traducir.
+7. **Modelo de procedencia de la evidencia (`app/core/evidence.py`):**
+   Cada relación mostrada se clasifica en una **categoría de evidencia** y se rastrea a su fuente: *ocurrencia reportada* (LOTUS/COCONUT), *bioactividad medida* (ChEMBL), *pertenencia a ruta* (Reactome), *enriquecimiento estadístico* (Reactome ORA) y *relación derivada de varios pasos*. Una **leyenda** en cada pestaña explica qué significa cada tipo. Regla central: una planta **nunca** se presenta como si actuara directamente sobre una ruta; el vínculo planta↔ruta es una inferencia (planta → metabolito → proteína medida → participante de ruta) y se etiqueta como tal. Membresía en Reactome y medición en ChEMBL se muestran como **dos capas de evidencia distintas**.
+
+### Comprensible para cualquier persona
+La portada incluye un desplegable *"¿Qué es esto y cómo se usa?"* en lenguaje llano; cada visualización lleva una pregunta corta que indica qué responde, y el puntaje se muestra como un **perfil de barras** con numerador/denominador reales. El objetivo es que tanto alguien sin formación como un especialista puedan leer los resultados sin malinterpretarlos.
 
 ---
 
