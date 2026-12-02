@@ -122,3 +122,33 @@ class TestPlantFlow:
         assert not at.exception
         warnings = " ".join(w.value for w in at.warning)
         assert "no se reconoció" in warnings.lower() or "no se reconocio" in warnings.lower()
+
+
+class TestAutocompleteSelectionRegression:
+    """Regression for StreamlitWidgetAlreadyInstantiatedError when picking a suggestion.
+
+    Selecting an autocomplete suggestion used to mutate the widget-bound key
+    `plant_search` inside an `if st.button(...)` block, which Streamlit >= 1.40 forbids
+    after the widget is instantiated. The fix moves the write into an `on_click`
+    callback. This test clicks a suggestion and asserts no exception + correct value.
+    """
+
+    def test_clicking_plant_suggestion_does_not_crash(self):
+        at = _fresh_app()
+        at.text_input(key="plant_search").set_value("curc").run(timeout=60)
+        assert not at.exception
+        candidates = [b for b in at.button if "Curcuma" in (b.label or "")]
+        assert candidates, "Expected a 'Curcuma longa' autocomplete suggestion button"
+        candidates[0].click().run(timeout=60)
+        assert not at.exception, f"Suggestion click raised: {at.exception}"
+        assert at.session_state["plant_search"] == "Curcuma longa"
+
+    def test_clicking_molecule_suggestion_does_not_crash(self):
+        at = _fresh_app()
+        at.text_input(key="mol_search").set_value("curcum").run(timeout=60)
+        assert not at.exception
+        sug_buttons = [b for b in at.button if (b.key or "").startswith("mol_search_sug_")]
+        if not sug_buttons:
+            pytest.skip("No molecule suggestions in this index/run")
+        sug_buttons[0].click().run(timeout=60)
+        assert not at.exception, f"Molecule suggestion click raised: {at.exception}"

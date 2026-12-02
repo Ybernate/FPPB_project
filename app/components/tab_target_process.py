@@ -18,7 +18,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from app.core import chembl_client, data_loader, scoring, reactome_client
+from app.core import build_info, chembl_client, data_loader, scoring, reactome_client
 from app.components import cards, charts, disclaimers, export
 
 logger = logging.getLogger(__name__)
@@ -26,9 +26,29 @@ logger = logging.getLogger(__name__)
 MAX_TARGET_COMPOUNDS = 50
 
 
+def _demo_index_notice() -> None:
+    """Explains that plant links come from the local index, which may be demo-only.
+
+    The target/pathway -> molecule -> plant mapping draws plant sources from the local
+    LOTUS/COCONUT index (AGENTS rule 4). In the demo index only Curcuma longa has
+    occurrences, so only it can appear as a source. This is surfaced honestly rather
+    than letting the user conclude the module 'only works with Curcuma'.
+    """
+    info = build_info.get_build_info()
+    if info.get("mode") == "demo":
+        st.info(
+            "ℹ️ El cruce hacia plantas usa el índice local de LOTUS/COCONUT. En **modo "
+            "demostración** solo *Curcuma longa* tiene datos, por lo que será la única "
+            "planta fuente que aparezca. Construya el índice completo "
+            "(`python scripts/prepare_data.py --download`) para cubrir todas las especies."
+        )
+
+
 def render_target_process_tab() -> None:
     """Renders the complete Tab 3 (Modo Proteína / Proceso) interface."""
     st.header("Exploración por Proteína o Proceso Biológico")
+
+    _demo_index_notice()
 
     target_mode = st.radio(
         "Modo de búsqueda:",
@@ -68,16 +88,23 @@ def _compounds_to_plants(
     compounds: list[dict[str, Any]],
     only_plants: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Maps ChEMBL compounds to source plants through the real index (review V8).
+    """Maps ChEMBL compounds to source plants through the whole local index (review V8).
 
-    Returns (molecule_rows, plant_rows, total_considered). molecule_rows carry the
-    plants each molecule was actually found in; no link is ever invented.
+    Efficient path:
+    1. Dedupe molecule IDs and resolve InChIKeys in one batched ChEMBL call.
+    2. Resolve ALL resulting InChIKey blocks to plants in ONE bulk SQL query over the
+       entire ``occurrences`` table (not just one species).
+    Returns (molecule_rows, plant_rows, total_considered). No link is ever invented.
     """
     considered = compounds[:MAX_TARGET_COMPOUNDS]
-    mol_ids = [c.get("chembl_mol") for c in considered if c.get("chembl_mol")]
+    # Dedupe molecule IDs so repeated measurements don't trigger repeated lookups.
+    unique_mol_ids = list({c.get("chembl_mol") for c in considered if c.get("chembl_mol")})
 
-    # Resolve ChEMBL molecule IDs -> InChIKeys -> plants, all from real data.
-    inchikeys = chembl_client.get_inchikeys_for_molecules(mol_ids)
+    inchikeys = chembl_client.get_inchikeys_for_molecules(unique_mol_ids)
+
+    # One bulk query maps every block -> its plants across the whole index.
+    blocks = [ik.split("-")[0] for ik in inchikeys.values() if ik]
+    plants_by_block = data_loader.get_plants_for_blocks(blocks)
 
     molecule_rows: list[dict[str, Any]] = []
     all_plants: dict[str, dict[str, Any]] = {}
@@ -85,15 +112,12 @@ def _compounds_to_plants(
     for c in considered:
         mol = c.get("chembl_mol", "")
         ik = inchikeys.get(mol)
-        plant_names: list[str] = []
-        if ik:
-            block1 = ik.split("-")[0]
-            plants = data_loader.get_compound_plants(block1)
-            plant_names = [p.get("canonical_name") for p in plants if p.get("canonical_name")]
-            for p in plants:
-                name = p.get("canonical_name")
-                if name:
-                    all_plants[name] = p
+        plants = plants_by_block.get(ik.split("-")[0], []) if ik else []
+        plant_names = [p.get("canonical_name") for p in plants if p.get("canonical_name")]
+        for p in plants:
+            name = p.get("canonical_name")
+            if name:
+                all_plants[name] = p
 
         if only_plants and not plant_names:
             continue

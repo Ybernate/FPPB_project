@@ -52,11 +52,14 @@ def _load_plant_data(canonical_name: str) -> tuple[list[dict], list[dict], dict,
     n_matched = len(chembl_compounds)
     to_analyse = chembl_compounds[:MAX_COMPOUNDS_FOR_ACTIVITIES]
 
+    # Fetch activities concurrently (cache hits cost nothing; misses share a pool),
+    # which removes the sequential-network penalty that made plant checks slow.
+    acts_by_mol = chembl_client.get_activities_for_molecules(
+        [c["chembl_id"] for c in to_analyse if c.get("chembl_id")]
+    )
     all_activities: list[dict[str, Any]] = []
     for c in to_analyse:
-        cid = c.get("chembl_id")
-        if cid:
-            all_activities.extend(chembl_client.get_activities_for_molecule(cid))
+        all_activities.extend(acts_by_mol.get(c.get("chembl_id"), []))
 
     uniprot_ids = sorted({a.get("uniprot") for a in all_activities if a.get("uniprot")})
     reactome_data = reactome_client.get_pathway_enrichment(uniprot_ids, page_size=15)

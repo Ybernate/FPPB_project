@@ -532,7 +532,7 @@ def get_compounds_for_target(
     target_chembl_id: str,
     pchembl_min: float = 6.0,
     exact_only: bool = True,
-    limit: int = 1000,
+    limit: int = 500,
     use_cache: bool = True,
     timeout: float = 15.0,
     db_path: Path = DEFAULT_DB_PATH,
@@ -581,13 +581,14 @@ def get_compounds_for_target(
         if cached is not None:
             return list(cached)
 
-    # 2. Fetch from ChEMBL REST API
+    # 2. Fetch from ChEMBL REST API, most potent first so a modest limit still
+    #    returns the biologically interesting hits (efficiency for Protein/Process mode).
     relation_param = "&standard_relation=%3D" if exact_only else ""
     pchembl_param = f"&pchembl_value__gte={pchembl_min}" if pchembl_min is not None else ""
     url = (
         f"{CHEMBL_BASE_URL}/activity.json?target_chembl_id={tid}"
         f"&standard_type__in=IC50,Ki&standard_units=nM&target_organism=Homo%20sapiens"
-        f"{pchembl_param}{relation_param}&limit={min(limit, 1000)}"
+        f"{pchembl_param}{relation_param}&order_by=-pchembl_value&limit={min(limit, 500)}"
         f"&only=molecule_chembl_id,target_chembl_id,standard_type,standard_relation,standard_value,pchembl_value"
     )
 
@@ -805,3 +806,49 @@ def search_targets_by_uniprots(
             time.sleep(0.1)
 
     return out
+
+
+def get_activities_for_molecules(
+    chembl_ids: list[str],
+    max_workers: int = 8,
+    use_cache: bool = True,
+    timeout: float = 15.0,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict[str, list[dict[str, Any]]]:
+    """Fetches activities for many molecules concurrently (efficiency).
+
+    Cache hits (pilot in-memory or on-disk api_cache) resolve with no network call;
+    only genuine misses hit ChEMBL, and those run on a small thread pool so a plant
+    with dozens of matched compounds no longer pays a sequential network penalty.
+    Returns {chembl_id: [activity, ...]}.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    ids = [c.strip().upper() for c in chembl_ids if c and c.strip()]
+    if not ids:
+        return {}
+
+    results: dict[str, list[dict[str, Any]]] = {}
+    misses: list[str] = []
+
+    # Resolve cache hits synchronously (cheap, no network).
+    _preload_pilot_data()
+    for cid in ids:
+        if cid in _PILOT_ACTIVITIES_BY_MOL:
+            results[cid] = list(_PILOT_ACTIVITIES_BY_MOL[cid])
+        elif use_cache and (cached := _get_from_cache(f"chembl:activities:{cid}", db_path=db_path)) is not None:
+            results[cid] = list(cached)
+        else:
+            misses.append(cid)
+
+    if misses:
+        workers = max(1, min(max_workers, len(misses)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            fetched = pool.map(
+                lambda c: (c, get_activities_for_molecule(c, use_cache=use_cache, timeout=timeout, db_path=db_path)),
+                misses,
+            )
+            for cid, acts in fetched:
+                results[cid] = acts
+
+    return results

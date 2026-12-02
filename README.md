@@ -172,6 +172,15 @@ El aplicativo cuenta con tres pestañas especializadas orientadas a facilitar la
 ### Modo 3: Búsqueda por Proteína o Proceso Biológico
 - **Sub-modo Proteína:** Búsqueda por símbolo genético oficial (ej. `PTGS2`, `EGFR`, `TNF`, `ESR1`) o nombre descriptivo (*"Prostaglandin G/H synthase 2"*).
 - **Sub-modo Proceso Biológico:** Búsqueda de vías de Reactome mediante términos en español o inglés (*"inflamación"*, *"apoptosis"*, *"ciclo celular"*). Si el término es una **enfermedad o condición clínica** (p. ej. "migraña"), la herramienta responde con honestidad que busca procesos biológicos, no enfermedades, y ofrece rutas de nombre cercano en vez de inventar un vínculo. Del proceso se recorre el pipeline real: ruta → participantes → blancos ChEMBL → moléculas → plantas del índice.
+
+> **Alcance de las plantas fuente.** Tanto en el sub-modo Proteína como en Proceso, las
+> dianas y actividades se consultan contra **todo ChEMBL**, pero el cruce hacia *plantas*
+> se resuelve contra el índice local de LOTUS/COCONUT (regla 4 de `AGENTS.md`). En **modo
+> demostración** ese índice solo contiene *Curcuma longa*, por lo que será la única planta
+> fuente visible; la app lo indica con un aviso. Con el índice completo
+> (`--download`) el módulo cubre todas las especies. El mapeo molécula→planta se resuelve
+> en una sola consulta en bloque y las actividades se descargan en paralelo (con caché en
+> disco), de modo que una segunda consulta de la misma diana es casi instantánea.
 - **Filtro botánico:** Conmutador (*toggle*) para mostrar *"Solo moléculas con planta fuente reportada"*, excluyendo compuestos puramente sintéticos de laboratorio.
 - **Control de potencia interactivo:** Deslizador dinámico de afinidad mínima ($p\text{ChEMBL} \ge 6.0$, equivalente a $IC_{50} \le 1\,\mu\text{M}$) para aislar moduladores moleculares de alta potencia.
 

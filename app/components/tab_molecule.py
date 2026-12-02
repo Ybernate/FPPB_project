@@ -167,18 +167,17 @@ def render_molecule_tab() -> None:
         if mol_entity.get("smiles"):
             st.markdown(f"**SMILES:** `{mol_entity.get('smiles')}`")
 
-    # Plant occurrences from the real index
-    target_block = mol_entity.get("inchikey_block1") or mol_entity.get("inchikey", "").split("-")[0]
-    plants = data_loader.get_compound_plants(target_block) if target_block else []
-
-    # ChEMBL activities (real)
-    activities = chembl_client.get_activities_for_molecule(cid) if cid else []
-
-    # Reactome enrichment from the molecule's measured targets (no CHEMBL140 branch)
-    uniprots = sorted({a.get("uniprot") for a in activities if a.get("uniprot")})
-    pathways: list[dict[str, Any]] = []
-    if uniprots:
-        pathways = reactome_client.get_pathway_enrichment(uniprots, page_size=10).get("pathways", [])
+    # Resolve plants (local index), activities (ChEMBL, cached) and pathways (Reactome,
+    # cached) with a visible progress indicator so the UI never looks frozen.
+    with st.status("Recuperando plantas fuente, bioactividad y rutas…", expanded=False) as status:
+        target_block = mol_entity.get("inchikey_block1") or mol_entity.get("inchikey", "").split("-")[0]
+        plants = data_loader.get_compound_plants(target_block) if target_block else []
+        activities = chembl_client.get_activities_for_molecule(cid) if cid else []
+        uniprots = sorted({a.get("uniprot") for a in activities if a.get("uniprot")})
+        pathways: list[dict[str, Any]] = []
+        if uniprots:
+            pathways = reactome_client.get_pathway_enrichment(uniprots, page_size=10).get("pathways", [])
+        status.update(label="Recuperación completada.", state="complete")
 
     # Evidence indicator
     evidence = scoring.calculate_molecule_evidence_score(mol_entity, activities, plants)
