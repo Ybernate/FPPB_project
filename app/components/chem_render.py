@@ -87,11 +87,58 @@ def render_molecule_svg(
     width: int = 260,
     height: int = 180,
 ) -> None:
-    """Renders 2D molecule drawing directly into Streamlit view."""
-    svg_html = smiles_to_svg(smiles, width=width, height=height, chembl_id=chembl_id)
-    st.markdown(svg_html, unsafe_allow_html=True)
-    if caption:
-        st.caption(caption)
+    """Renders a 2D molecule drawing reliably into the Streamlit view.
+
+    Streamlit's ``st.markdown(..., unsafe_allow_html=True)`` sanitizes inline ``<svg>``
+    and ``<img>`` content, which is why structures sometimes showed an empty box. We
+    therefore render a PNG with RDKit and pass the bytes to ``st.image`` (never
+    sanitized). Fallbacks: the ChEMBL depiction image by URL, then a text note.
+    """
+    png = smiles_to_png_bytes(smiles, width=width, height=height)
+    if png is not None:
+        st.image(png, caption=caption or None, width=width)
+        return
+
+    cid = str(chembl_id).strip().upper() if chembl_id else ""
+    if cid.startswith("CHEMBL"):
+        # st.image fetches the URL itself; no HTML sanitation involved.
+        st.image(
+            f"https://www.ebi.ac.uk/chembl/api/data/image/{cid}.svg",
+            caption=caption or None,
+            width=width,
+        )
+        return
+
+    st.caption("🧪 Estructura 2D no disponible" + (f" — {caption}" if caption else ""))
+
+
+@functools.lru_cache(maxsize=256)
+def smiles_to_png_bytes(smiles: str, width: int = 260, height: int = 180) -> Optional[bytes]:
+    """Renders a SMILES to PNG bytes with RDKit, or None if it cannot be drawn.
+
+    PNG bytes render through ``st.image`` without any HTML sanitation, so the 2D
+    structure shows consistently (unlike inline SVG via markdown).
+    """
+    if not smiles or not smiles.strip():
+        return None
+    try:
+        from rdkit import Chem
+        from rdkit.Chem.Draw import rdMolDraw2D
+
+        mol = Chem.MolFromSmiles(smiles.strip())
+        if mol is None:
+            return None
+        drawer = rdMolDraw2D.MolDraw2DCairo(width, height)
+        opts = drawer.drawOptions()
+        opts.clearBackground = True
+        opts.bondLineWidth = 2
+        opts.padding = 0.08
+        drawer.DrawMolecule(mol)
+        drawer.FinishDrawing()
+        return drawer.GetDrawingText()
+    except Exception as e:  # pragma: no cover - Cairo may be unavailable in some builds
+        logger.debug("RDKit PNG generation failed for %s: %s", smiles, e)
+        return None
 
 
 @functools.lru_cache(maxsize=256)

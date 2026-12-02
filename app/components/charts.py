@@ -49,22 +49,30 @@ def render_data_funnel(
     not_found = r_data.get("not_found_count", 0)
     reactome_targets = max(0, unique_targets - not_found) if unique_targets > 0 else 0
 
+    # Labels name the UNIT of each stage (records vs structures vs molecules vs
+    # proteins) because these are different units of analysis, not one shrinking count.
     stages = [
-        "1. Registros en LOTUS / COCONUT",
-        "2. Estructuras distintas (InChIKey Bloque 1)",
-        "3. Coincidencia en ChEMBL",
-        "4. Con bioactividad humana (IC50/Ki)",
-        "5. Blancos proteicos individuales",
-        "6. Reconocidos en Reactome",
+        "1. Registros de ocurrencia (LOTUS/COCONUT)",
+        "2. Estructuras distintas (InChIKey bloque 1)",
+        "3. Moléculas con estructura en ChEMBL",
+        "4. Moléculas con bioactividad humana IC50/Ki",
+        "5. Proteínas humanas individuales medidas",
+        "6. Proteínas reconocidas en Reactome",
     ]
+    # Genuine values — zeros are shown as zero (not forced to 1), so an empty stage
+    # reads honestly instead of looking like it has one record (review: funnel zeros).
     values = [
-        max(1, total_records),
-        max(1, unique_structures),
-        max(1, chembl_matches),
-        max(1, mols_with_activity),
-        max(1, unique_targets),
-        max(1, reactome_targets),
+        total_records,
+        unique_structures,
+        chembl_matches,
+        mols_with_activity,
+        unique_targets,
+        reactome_targets,
     ]
+
+    if total_records == 0:
+        st.info("No hay registros de compuestos para construir el embudo de evidencia.")
+        return
 
     fig = go.Figure(
         go.Funnel(
@@ -82,7 +90,7 @@ def render_data_funnel(
 
     fig.update_layout(
         title={
-            "text": "<b>Embudo de Atrición de Evidencia Científica</b>",
+            "text": "<b>De registros botánicos a rutas biológicas</b>",
             "font": {"size": 16, "color": "#1B4332"},
             "x": 0.5,
             "xanchor": "center",
@@ -95,6 +103,15 @@ def render_data_funnel(
     )
 
     st.plotly_chart(fig)
+    st.caption(
+        "Cada etapa cuenta una cosa distinta (registros, estructuras, moléculas, proteínas): "
+        "es la pérdida de información al pasar de 'qué contiene la planta' a 'qué se ha medido', "
+        "no una reducción de una misma cantidad."
+    )
+    # Honest empty-stage callout.
+    first_zero = next((stages[i] for i, v in enumerate(values) if v == 0), None)
+    if first_zero:
+        st.caption(f"ℹ️ A partir de «{first_zero}» no hay datos todavía para esta planta.")
 
 
 def render_tripartite_network(
@@ -112,10 +129,12 @@ def render_tripartite_network(
         st.info("No hay suficientes interacciones moleculares para construir el grafo de red.")
         return
 
-    # Count targets per compound
+    # Count distinct targets per compound and measurements per (mol, target) edge.
     mol_target_map: dict[str, set[str]] = {}
     mol_name_map: dict[str, str] = {}
     target_name_map: dict[str, str] = {}
+    edge_measurements: dict[tuple[str, str], int] = {}
+    target_measurements: dict[str, int] = {}
 
     for c in compounds:
         cid = c.get("chembl_id")
@@ -129,17 +148,28 @@ def render_tripartite_network(
         if mol and u:
             mol_target_map.setdefault(mol, set()).add(u)
             target_name_map[u] = t_name
+            edge_measurements[(mol, u)] = edge_measurements.get((mol, u), 0) + 1
+            target_measurements[u] = target_measurements.get(u, 0) + 1
 
-    # Select top compounds by target count
-    sorted_mols = sorted(mol_target_map.keys(), key=lambda m: len(mol_target_map[m]), reverse=True)[:max_compounds]
+    # Select top compounds by distinct-target count, tie-broken by ID for determinism.
+    sorted_mols = sorted(
+        mol_target_map.keys(),
+        key=lambda m: (len(mol_target_map[m]), m),
+        reverse=True,
+    )[:max_compounds]
     if not sorted_mols:
         return
 
-    # Collect targets of these top compounds
-    selected_targets: set[str] = set()
+    # Prioritise targets deterministically: most measurements first, then name — so the
+    # truncation keeps a meaningful, reproducible set (not an arbitrary set ordering).
+    candidate_targets: set[str] = set()
     for m in sorted_mols:
-        selected_targets.update(mol_target_map[m])
-    target_list = list(selected_targets)[:max_targets]
+        candidate_targets.update(mol_target_map[m])
+    target_list = sorted(
+        candidate_targets,
+        key=lambda u: (target_measurements.get(u, 0), u),
+        reverse=True,
+    )[:max_targets]
 
     # Coordinate layout
     # Layer 0: Plant (x=0)
@@ -168,22 +198,27 @@ def render_tripartite_network(
         y = (j + 1) / (n_targets + 1)
         target_coords[t] = (2.0, y)
 
-    # Mol -> Target edges
+    # Mol -> Target edges, bucketed into width tiers by measurement count so thicker
+    # lines = more qualifying measurements (Plotly can't vary width within one trace).
+    tier_edges: dict[float, tuple[list, list]] = {1.0: ([], []), 2.0: ([], []), 3.5: ([], [])}
     for m in sorted_mols:
         mx, my = mol_coords[m]
         for t in mol_target_map[m]:
             if t in target_coords:
                 tx, ty = target_coords[t]
-                edge_x.extend([mx, tx, None])
-                edge_y.extend([my, ty, None])
+                n = edge_measurements.get((m, t), 1)
+                width = 3.5 if n >= 5 else (2.0 if n >= 2 else 1.0)
+                tier_edges[width][0].extend([mx, tx, None])
+                tier_edges[width][1].extend([my, ty, None])
 
-    edge_trace = go.Scatter(
-        x=edge_x,
-        y=edge_y,
-        line={"width": 1.2, "color": "rgba(45, 106, 79, 0.25)"},
-        hoverinfo="none",
-        mode="lines",
-    )
+    edge_traces = [
+        go.Scatter(
+            x=ex, y=ey,
+            line={"width": w, "color": "rgba(45, 106, 79, 0.28)"},
+            hoverinfo="none", mode="lines",
+        )
+        for w, (ex, ey) in tier_edges.items() if ex
+    ]
 
     # Nodes trace
     node_x = [0.0]
@@ -199,19 +234,24 @@ def render_tripartite_network(
         m_label = mol_name_map.get(m, m)
         node_x.append(mx)
         node_y.append(my)
-        node_text.append(f"🧪 <b>{m_label}</b> ({m})<br>Blancos reportados: {t_cnt}")
+        # Node size encodes distinct-target count; tooltip states both counts clearly.
+        n_meas_mol = sum(edge_measurements.get((m, u), 0) for u in mol_target_map[m])
+        node_text.append(
+            f"🧪 <b>{m_label}</b> ({m})<br>Blancos distintos: {t_cnt}<br>Mediciones: {n_meas_mol}"
+        )
         node_color.append("#D97706" if t_cnt >= 20 else "#2D6A4F")
         node_size.append(max(16, min(32, 14 + t_cnt // 4)))
 
-    # Add targets
+    # Add targets; size encodes number of qualifying measurements on that protein.
     for t in target_list:
         tx, ty = target_coords[t]
         t_label = target_name_map.get(t, t)
+        tn = target_measurements.get(t, 0)
         node_x.append(tx)
         node_y.append(ty)
-        node_text.append(f"🎯 <b>{t_label}</b> ({t})")
+        node_text.append(f"🎯 <b>{t_label}</b> ({t})<br>Mediciones: {tn}")
         node_color.append("#0284C7")
-        node_size.append(12)
+        node_size.append(max(10, min(22, 8 + tn)))
 
     node_trace = go.Scatter(
         x=node_x,
@@ -229,10 +269,10 @@ def render_tripartite_network(
     )
 
     fig = go.Figure(
-        data=[edge_trace, node_trace],
+        data=[*edge_traces, node_trace],
         layout=go.Layout(
             title={
-                "text": "<b>Red Tripartita: Planta → Moléculas → Blancos Proteicos</b>",
+                "text": "<b>Quién aporta los blancos: Planta → Moléculas → Proteínas</b>",
                 "font": {"size": 16, "color": "#1B4332"},
                 "x": 0.5,
                 "xanchor": "center",
@@ -249,6 +289,11 @@ def render_tripartite_network(
     )
 
     st.plotly_chart(fig)
+    st.caption(
+        "Tamaño del nodo de molécula = número de blancos distintos; grosor de línea = "
+        "número de mediciones. Si una sola molécula irradia casi todas las conexiones, la "
+        "cobertura de la planta depende de ese compuesto, no de la planta entera."
+    )
 
 
 def _pathway_molecule_hover(

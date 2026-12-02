@@ -22,8 +22,11 @@ from app.components import autocomplete, cards, charts, chem_render, disclaimers
 logger = logging.getLogger(__name__)
 
 # Cap on compounds routed through the (network-bound) ChEMBL activity fetch. The
-# cap is disclosed in the UI when it bites (review D6); it is not a silent truncation.
-MAX_COMPOUNDS_FOR_ACTIVITIES = 60
+# Cap on compounds routed through the ChEMBL activity fetch. Parallel + cached fetching
+# makes a larger cap affordable; compounds are prioritised by reference count so the most
+# strongly-evidenced chemistry is always analysed first. The cap is disclosed in the UI
+# and fed into the score as an explicit "analysis coverage" (review: 60-compound bias).
+MAX_COMPOUNDS_FOR_ACTIVITIES = 200
 
 
 def _load_plant_data(canonical_name: str) -> tuple[list[dict], list[dict], dict, dict, dict]:
@@ -46,9 +49,18 @@ def _load_plant_data(canonical_name: str) -> tuple[list[dict], list[dict], dict,
                 c["name"] = m.get("pref_name") or m.get("name")
             c["n_blancos_proteina"] = m.get("n_blancos_proteina", 0)
 
-    # One pipeline for every plant: fetch activities for all matched compounds,
-    # up to a disclosed cap. No special-casing of Curcuma or CHEMBL140.
-    chembl_compounds = [c for c in compounds if c.get("chembl_id")]
+    # One pipeline for every plant. Prioritise the most strongly-evidenced compounds
+    # (by reference count) so a cap, if reached, keeps the biologically central
+    # chemistry rather than an arbitrary slice. No special-casing of any entity.
+    def _refs(c: dict[str, Any]) -> int:
+        try:
+            return int(c.get("n_refs") or c.get("reference_count", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    chembl_compounds = sorted(
+        (c for c in compounds if c.get("chembl_id")), key=_refs, reverse=True
+    )
     n_matched = len(chembl_compounds)
     to_analyse = chembl_compounds[:MAX_COMPOUNDS_FOR_ACTIVITIES]
 
@@ -64,7 +76,17 @@ def _load_plant_data(canonical_name: str) -> tuple[list[dict], list[dict], dict,
     uniprot_ids = sorted({a.get("uniprot") for a in all_activities if a.get("uniprot")})
     reactome_data = reactome_client.get_pathway_enrichment(uniprot_ids, page_size=15)
 
-    score_dict = scoring.calculate_data_coverage_score(compounds, all_activities, reactome_data)
+    # Tell the scorer how much of the matched chemistry was actually analysed so the
+    # coverage components (B/C) are computed over the analysed set and the score can be
+    # flagged provisional when the cap bit (addresses the 60-compound bias concern).
+    analysis_coverage = {
+        "matched": n_matched,
+        "analysed": len(to_analyse),
+        "capped": n_matched > len(to_analyse),
+    }
+    score_dict = scoring.calculate_data_coverage_score(
+        compounds, all_activities, reactome_data, analysis_coverage=analysis_coverage
+    )
 
     meta = {
         "n_matched": n_matched,
@@ -136,13 +158,7 @@ def render_plant_tab() -> None:
 
     # Mandatory pre-clinical disclaimer (R4) — rendered once, here, per screen.
     disclaimers.render_preclinical_disclaimer()
-
-    # Disclose the analysis cap when it bit (review D6).
-    if meta.get("capped"):
-        st.info(
-            f"ℹ️ Se analizaron {meta['n_analysed']} de {meta['n_matched']} compuestos con "
-            "coincidencia en ChEMBL (límite para mantener la respuesta ágil)."
-        )
+    # (The analysis cap is disclosed inside the coverage card as a "provisional" note.)
 
     # Scientific honesty alerts (R4)
     dominance_data = score_dict.get("dominance", {})

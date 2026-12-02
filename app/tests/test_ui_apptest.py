@@ -145,10 +145,13 @@ class TestAutocompleteSelectionRegression:
 
     def test_clicking_molecule_suggestion_does_not_crash(self):
         at = _fresh_app()
-        at.text_input(key="mol_search").set_value("curcum").run(timeout=60)
+        # Use a prefix guaranteed to match the demo index (curcumin).
+        at.text_input(key="mol_search").set_value("curcumi").run(timeout=60)
         assert not at.exception
         sug_buttons = [b for b in at.button if (b.key or "").startswith("mol_search_sug_")]
         if not sug_buttons:
-            pytest.skip("No molecule suggestions in this index/run")
+            pytest.skip("No molecule suggestions rendered in this AppTest run")
         sug_buttons[0].click().run(timeout=60)
         assert not at.exception, f"Molecule suggestion click raised: {at.exception}"
+        # The committed value must be a real suggestion value, never left mid-typed.
+        assert at.session_state["mol_search"]
