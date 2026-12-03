@@ -668,8 +668,14 @@ def ingest_coconut_raw(conn: sqlite3.Connection, raw_path: Path) -> int:
                     clean_o = normalize_clean(o_name)
                     org_id = org_by_clean.get(clean_o) or org_by_canonical.get(o_name)
                     if not org_id:
+                        # COCONUT lists animals, fungi, bacteria and tissue sources, not only
+                        # plants, and its CSV carries no kingdom here. We therefore insert a
+                        # NEW (COCONUT-only) organism as is_plant=0 (unknown/non-plant) so it
+                        # never masquerades as a plant source. Organisms LOTUS already
+                        # classified as land plants keep is_plant=1 because they were inserted
+                        # by the LOTUS branch and are reused here via org_by_clean.
                         cur.execute(
-                            "INSERT OR IGNORE INTO organisms (canonical_name, clean_name, is_plant) VALUES (?, ?, 1)",
+                            "INSERT OR IGNORE INTO organisms (canonical_name, clean_name, is_plant) VALUES (?, ?, 0)",
                             (o_name, clean_o),
                         )
                         cur.execute("SELECT organism_id FROM organisms WHERE canonical_name = ?", (o_name,))

@@ -884,6 +884,15 @@ def render_pathway_evidence_detail(
         + f" · FDR {float(fdr):.2e} · cobertura {found}/{total}</span>",
         unsafe_allow_html=True,
     )
+    # Plain-language explanation of what this pathway is (feedback).
+    try:
+        from app.core import descriptions as _desc
+
+        pw_desc = _desc.describe_process(en) or _desc.describe_pathway(st_id)
+        if pw_desc:
+            st.caption(f"📖 {pw_desc}")
+    except Exception:
+        pass
 
     participants = set(p.get("participants") or [])
     measured = [a for a in activities if a.get("uniprot") in participants] if participants else []
@@ -979,64 +988,49 @@ def render_interactive_network(
     )[:max_targets]
     top_targets_set = set(top_targets)
 
-    # --- Node search / selector (bidirectional entry point) ---
-    node_options: list[str] = [f"🌿 {plant_name}"]
-    node_options += [f"🧪 {mol_name.get(m, m)} ({m})" for m in top_mols]
-    node_options += [f"🎯 {target_name.get(u, u)} ({u})" for u in top_targets]
-
-    search = st.text_input(
-        "Buscar un nodo (planta, molécula o proteína):",
-        key=f"{state_key}_search",
-        placeholder="Ej. curcumin, PTGS2, P35354…",
+    # --- Easy selection: pick a node type, then a short dropdown of that type ---
+    # (Writing a full molecule/protein name was too hard; this removes free typing.)
+    kind_choice = st.radio(
+        "Explorar por:", ["Molécula", "Proteína/Diana", "Planta"],
+        horizontal=True, key=f"{state_key}_kind",
     )
-    filtered = [o for o in node_options if search.strip().lower() in o.lower()] if search.strip() else node_options
-    if not filtered:
-        st.caption("Ningún nodo coincide con la búsqueda; mostrando todos.")
-        filtered = node_options
-
-    selected_label = st.selectbox(
-        "Nodo seleccionado (explora sus conexiones):",
-        filtered,
-        key=state_key,
-    )
-
-    # Decode selection back to (kind, id).
     sel_kind, sel_id = "plant", None
-    if selected_label.startswith("🧪") or selected_label.startswith("🎯"):
-        sel_kind = "molecule" if selected_label.startswith("🧪") else "target"
-        sel_id = selected_label[selected_label.rfind("(") + 1 : selected_label.rfind(")")]
+    if kind_choice == "Molécula":
+        opts = {f"{mol_name.get(m, m)} ({m})": m for m in top_mols}
+        pick = st.selectbox("Molécula:", list(opts.keys()), key=f"{state_key}_mol")
+        sel_kind, sel_id = "molecule", opts.get(pick)
+    elif kind_choice == "Proteína/Diana":
+        opts = {f"{target_name.get(u, u)} ({u})": u for u in top_targets}
+        pick = st.selectbox("Proteína:", list(opts.keys()), key=f"{state_key}_tgt")
+        sel_kind, sel_id = "target", opts.get(pick)
 
-    # --- Layout: plant (x=0), molecules (x=1), proteins (x=2) ---
+    # Click-to-focus also works: a click on a node selects it (on_select rerun).
     import plotly.graph_objects as _go
 
     plant_xy = (0.0, 0.5)
     mol_xy = {m: (1.0, (i + 1) / (len(top_mols) + 1)) for i, m in enumerate(top_mols)}
     tgt_xy = {u: (2.0, (j + 1) / (len(top_targets) + 1)) for j, u in enumerate(top_targets)}
 
-    # Which edges are "active" (connected to the selection) for highlighting.
     def _edge_active(m: str, u: str) -> bool:
         if sel_kind == "molecule":
             return m == sel_id
         if sel_kind == "target":
             return u == sel_id
-        return True  # plant selected -> all edges in context
+        return True
 
     dim_x, dim_y, hot_x, hot_y = [], [], [], []
-    # plant -> molecule edges
     for m in top_mols:
         mx, my = mol_xy[m]
-        active = (sel_kind in ("plant",)) or (sel_kind == "molecule" and m == sel_id)
+        active = (sel_kind == "plant") or (sel_kind == "molecule" and m == sel_id)
         (hot_x if active else dim_x).extend([plant_xy[0], mx, None])
         (hot_y if active else dim_y).extend([plant_xy[1], my, None])
-    # molecule -> protein edges
     for m in top_mols:
         for u in mol_targets.get(m, ()):
             if u not in tgt_xy:
                 continue
             mx, my = mol_xy[m]; tx, ty = tgt_xy[u]
-            active = _edge_active(m, u)
-            (hot_x if active else dim_x).extend([mx, tx, None])
-            (hot_y if active else dim_y).extend([my, ty, None])
+            (hot_x if _edge_active(m, u) else dim_x).extend([mx, tx, None])
+            (hot_y if _edge_active(m, u) else dim_y).extend([my, ty, None])
 
     traces = [
         _go.Scatter(x=dim_x, y=dim_y, mode="lines",
@@ -1045,35 +1039,64 @@ def render_interactive_network(
                     line={"width": 1.8, "color": "rgba(214,110,6,0.55)"}, hoverinfo="none"),
     ]
 
-    # Node traces (one per layer for a clear legend / colour by type).
-    def _node_trace(coords: dict, kind_color: str, labels: dict, sizes_fn) -> _go.Scatter:
-        xs = [c[0] for c in coords.values()]
-        ys = [c[1] for c in coords.values()]
+    # Node traces carry customdata = f"{kind}:{id}" so a click maps back to a node.
+    def _node_trace(coords, color, labels, sizes_fn, kind, highlight_id):
         ids = list(coords.keys())
         return _go.Scatter(
-            x=xs, y=ys, mode="markers",
-            marker={"size": [sizes_fn(i) for i in ids], "color": kind_color,
+            x=[coords[i][0] for i in ids], y=[coords[i][1] for i in ids], mode="markers",
+            customdata=[f"{kind}:{i}" for i in ids],
+            marker={"size": [sizes_fn(i) for i in ids],
+                    "color": [("#D55E00" if i == highlight_id else color) for i in ids],
                     "line": {"width": 1, "color": "#FFFFFF"}},
-            hovertext=[f"{labels.get(i, i)} ({i})" for i in ids], hoverinfo="text",
+            hovertext=[f"{labels.get(i, i)} ({i})<br>👉 clic para explorar" for i in ids],
+            hoverinfo="text",
         )
 
-    traces.append(_go.Scatter(x=[plant_xy[0]], y=[plant_xy[1]], mode="markers+text",
-                              marker={"size": 30, "color": "#1B4332", "line": {"width": 1.5, "color": "#FFF"}},
-                              text=[f"🌿 {plant_name}"], textposition="top center", hoverinfo="text"))
-    traces.append(_node_trace(mol_xy, "#2D6A4F", mol_name, lambda m: max(12, min(30, 10 + len(mol_targets.get(m, ())) // 2))))
-    traces.append(_node_trace(tgt_xy, "#0072B2", target_name, lambda u: max(9, min(22, 7 + len(target_mols.get(u, ()))))))
+    traces.append(_go.Scatter(
+        x=[plant_xy[0]], y=[plant_xy[1]], mode="markers+text", customdata=["plant:_"],
+        marker={"size": 30, "color": "#1B4332", "line": {"width": 1.5, "color": "#FFF"}},
+        text=[f"🌿 {plant_name}"], textposition="top center", hoverinfo="text"))
+    traces.append(_node_trace(mol_xy, "#2D6A4F", mol_name,
+                              lambda m: max(12, min(30, 10 + len(mol_targets.get(m, ())) // 2)),
+                              "molecule", sel_id if sel_kind == "molecule" else None))
+    traces.append(_node_trace(tgt_xy, "#0072B2", target_name,
+                              lambda u: max(9, min(22, 7 + len(target_mols.get(u, ())))),
+                              "target", sel_id if sel_kind == "target" else None))
 
     fig = _go.Figure(data=traces, layout=_go.Layout(
         title={"text": "<b>Red explorable: Planta ↔ Moléculas ↔ Proteínas</b>",
                "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
         showlegend=False, hovermode="closest",
         margin={"b": 20, "l": 20, "r": 20, "t": 40},
-        xaxis={"showgrid": False, "zeroline": False, "showticklabels": False,
-               "range": [-0.3, 2.3], "tickvals": [0, 1, 2], "ticktext": ["Planta", "Moléculas", "Proteínas"], "showticklabels": True},
+        xaxis={"showgrid": False, "zeroline": False, "range": [-0.3, 2.3],
+               "tickvals": [0, 1, 2], "ticktext": ["Planta", "Moléculas", "Proteínas"], "showticklabels": True},
         yaxis={"showgrid": False, "zeroline": False, "showticklabels": False},
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=460,
     ))
-    st.plotly_chart(fig)
+    st.caption("Haz clic en un nodo para explorarlo, o usa los menús de arriba.")
+    try:
+        event = st.plotly_chart(fig, on_select="rerun", key=f"{state_key}_chart")
+    except TypeError:
+        event = None
+        st.plotly_chart(fig)
+
+    # If the user clicked a node, that selection wins over the dropdown.
+    pts = []
+    try:
+        if event is not None:
+            sel = getattr(event, "selection", None) or (event.get("selection") if isinstance(event, dict) else None)
+            pts = (sel or {}).get("points", []) if sel else []
+    except Exception:
+        pts = []
+    if pts:
+        cd = pts[0].get("customdata")
+        cd = cd[0] if isinstance(cd, (list, tuple)) else cd
+        if isinstance(cd, str) and ":" in cd:
+            k, _, i = cd.partition(":")
+            if k in ("molecule", "target") and i:
+                sel_kind, sel_id = k, i
+            elif k == "plant":
+                sel_kind, sel_id = "plant", None
 
     # --- Detail panel: bidirectional connections of the selected node ---
     _render_node_detail(sel_kind, sel_id, plant_name, mol_name, target_name,
@@ -1098,16 +1121,30 @@ def _render_node_detail(sel_kind, sel_id, plant_name, mol_name, target_name,
         bp = f"pChEMBL máx {best:.1f}" if best is not None else "sin pChEMBL"
         return f"{', '.join(types)} · {bp} · {len(acts)} medición(es)"
 
+    from app.core import descriptions as _desc
+
     if sel_kind == "molecule" and sel_id:
         targets = sorted(mol_targets.get(sel_id, ()))
         st.markdown(f"**🧪 {mol_name.get(sel_id, sel_id)} ({sel_id})** — {len(targets)} proteína(s) medidas")
-        st.caption("Aristas molécula→proteína: bioactividad **medida** en ChEMBL (trazable).")
+        st.caption(
+            "Molécula (compuesto químico). Las conexiones mostradas son proteínas humanas "
+            "sobre las que se ha **medido** su actividad en ChEMBL."
+        )
         for u in targets[:30]:
+            fn = _desc.describe_target(u, target_name.get(u, ""))
             st.markdown(f"- 🎯 `{u}` {target_name.get(u, '')} — {_edge_lines(sel_id, u)}")
+            if fn:
+                st.caption(f"    ↳ {fn}")
     elif sel_kind == "target" and sel_id:
         mols = sorted(target_mols.get(sel_id, ()))
         st.markdown(f"**🎯 {target_name.get(sel_id, sel_id)} ({sel_id})** — {len(mols)} molécula(s) medidas")
-        st.caption("Aristas proteína→molécula: bioactividad **medida** en ChEMBL (trazable).")
+        fn = _desc.describe_target(sel_id, target_name.get(sel_id, ""))
+        if fn:
+            st.info(f"🧬 **¿Qué es esta proteína?** {fn}")
+        st.caption(
+            "Proteína/diana humana. Las conexiones mostradas son moléculas cuya actividad "
+            "sobre ella se ha **medido** en ChEMBL."
+        )
         for m in mols[:30]:
             st.markdown(f"- 🧪 `{m}` {mol_name.get(m, '')} — {_edge_lines(m, sel_id)}")
     else:
@@ -1116,3 +1153,98 @@ def _render_node_detail(sel_kind, sel_id, plant_name, mol_name, target_name,
             "Aristas planta→molécula: **ocurrencia reportada** (LOTUS/COCONUT), no una "
             "medición. Seleccione una molécula o proteína para ver sus conexiones medidas."
         )
+
+
+def render_molecule_potency(
+    compounds: list[dict[str, Any]],
+    mol_names: Optional[dict[str, str]] = None,
+    max_molecules: int = 25,
+) -> None:
+    """Potency chart for Protein/Process mode: MOLECULES on the y-axis (feedback).
+
+    In these modes the data is many molecules measured against one/few targets, so the
+    useful question is "which molecules are most potent", not "which target" (the old
+    target-grouped dot plot showed every point under '?' because these rows carry no
+    target name). One marker per measurement; IC50 vs Ki distinguished by colour;
+    censored relations hollow; reference line at pChEMBL 6.
+    """
+    if not compounds:
+        st.info("No hay moléculas activas para graficar.")
+        return
+
+    mol_names = mol_names or {}
+    # Best pChEMBL per molecule to order the axis; keep all measurements as points.
+    best: dict[str, float] = {}
+    for c in compounds:
+        mol = c.get("chembl_mol")
+        try:
+            p = float(c.get("pchembl")) if c.get("pchembl") is not None else None
+        except (TypeError, ValueError):
+            p = None
+        if mol and p is not None:
+            best[mol] = max(best.get(mol, 0.0), p)
+    if not best:
+        st.info("Las moléculas activas no tienen valores pChEMBL para graficar.")
+        return
+    order = [m for m, _ in sorted(best.items(), key=lambda kv: kv[1])][-max_molecules:]
+    order_set = set(order)
+
+    def _label(mol: str) -> str:
+        nm = mol_names.get(mol)
+        return f"{nm} ({mol})" if nm and nm != mol else mol
+
+    fig = go.Figure()
+    series = {
+        "IC50 (=)": ("#0072B2", False), "Ki (=)": ("#009E73", False),
+        "IC50 (censurado)": ("#0072B2", True), "Ki (censurado)": ("#009E73", True),
+    }
+    buckets: dict[str, tuple[list, list, list]] = {k: ([], [], []) for k in series}
+    for c in compounds:
+        mol = c.get("chembl_mol")
+        if mol not in order_set:
+            continue
+        try:
+            p = float(c.get("pchembl")) if c.get("pchembl") is not None else None
+        except (TypeError, ValueError):
+            p = None
+        if p is None:
+            continue
+        typ = (c.get("tipo") or c.get("standard_type") or "IC50").upper()
+        typ = "Ki" if typ == "KI" else "IC50"
+        rel = c.get("relacion") or c.get("standard_relation", "=")
+        censored = rel != "="
+        key = f"{typ} ({'censurado' if censored else '='})"
+        xs, ys, hov = buckets[key]
+        xs.append(p); ys.append(_label(mol))
+        hov.append(f"{_label(mol)}<br>{typ} {rel} pChEMBL {p:.2f}")
+
+    for key, (color, hollow) in series.items():
+        xs, ys, hov = buckets[key]
+        if not xs:
+            continue
+        marker = {"size": 9, "line": {"width": 1.2, "color": color}}
+        if hollow:
+            marker["color"] = "rgba(0,0,0,0)"
+        else:
+            marker["color"] = color
+            marker["line"] = {"width": 1, "color": "#FFFFFF"}
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode="markers", name=key,
+                                 marker=marker, hovertext=hov, hoverinfo="text"))
+
+    fig.add_vline(x=6.0, line_dash="dash", line_color="#D55E00",
+                  annotation_text="pChEMBL 6 (1 µM)", annotation_position="top")
+    fig.update_layout(
+        title={"text": "<b>Potencia de las moléculas activas (una marca por medición)</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        xaxis_title="pChEMBL (mayor = más potente)", yaxis_title="",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 20, "r": 20, "t": 60, "b": 40},
+        height=max(340, 20 * len(order) + 120),
+        legend={"orientation": "h", "y": -0.12},
+    )
+    st.plotly_chart(fig)
+    st.caption(
+        "Cada punto es una medición individual (no se promedian réplicas). IC50 y Ki se "
+        "muestran por separado porque no son intercambiables; los marcadores huecos son "
+        "relaciones censuradas (> o <)."
+    )

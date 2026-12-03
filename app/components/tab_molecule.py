@@ -228,6 +228,11 @@ def render_molecule_tab() -> None:
 
     # Molecule details & structure
     st.subheader(f"Entidad Química: {mol_entity.get('name', query)}")
+    st.caption(
+        "Una **molécula** es un compuesto químico. Abajo verás en qué plantas se ha "
+        "reportado (si alguna), sobre qué proteínas humanas se ha medido su actividad y "
+        "en qué rutas biológicas participan esas proteínas."
+    )
     col_str, col_meta = st.columns([1, 2])
     with col_str:
         chem_render.render_molecule_svg(

@@ -171,3 +171,67 @@ class TestInteractiveNetwork:
             {"chembl_mol": "CHEMBL140", "uniprot": "P00915", "target": "CA1", "tipo": "Ki", "pchembl": 7.2, "standard_relation": "="},
         ]
         charts.render_interactive_network("Curcuma longa", comps, acts)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Follow-up fixes: molecule-potency chart (no '?'), descriptions, faster process
+# ---------------------------------------------------------------------------
+class TestMoleculePotencyChart:
+    def test_potency_chart_groups_by_molecule_not_missing_target(self, monkeypatch):
+        """render_molecule_potency must work from rows WITHOUT a target name (the data
+        get_compounds_for_target returns), i.e. it must not fall back to '?'."""
+        import streamlit as st
+
+        captured = {}
+
+        def fake_plot(fig, *a, **k):
+            # Collect the y-axis category labels across traces.
+            labels = []
+            for tr in fig.data:
+                labels += list(getattr(tr, "y", []) or [])
+            captured["labels"] = labels
+
+        for n in ["info", "caption"]:
+            monkeypatch.setattr(st, n, lambda *a, **k: None, raising=False)
+        monkeypatch.setattr(st, "plotly_chart", fake_plot, raising=False)
+
+        from app.components import charts
+        rows = [
+            {"chembl_mol": "CHEMBLA", "standard_type": "IC50", "standard_relation": "=", "pchembl": 8.1, "target": None},
+            {"chembl_mol": "CHEMBLB", "standard_type": "Ki", "standard_relation": ">", "pchembl": 6.3, "target": None},
+        ]
+        charts.render_molecule_potency(rows, mol_names={"CHEMBLA": "Mol A"})
+        labels = captured.get("labels", [])
+        assert any("Mol A" in str(l) or "CHEMBLA" in str(l) for l in labels)
+        assert "?" not in labels, "Molecule potency must not label points as '?'"
+
+
+class TestDescriptions:
+    def test_describe_target_known_and_unknown(self):
+        from app.core import descriptions
+
+        assert "COX-2" in descriptions.describe_target("PTGS2") or "prostaglandin" in descriptions.describe_target("PTGS2").lower()
+        # Unknown target: honest, no invented function.
+        out = descriptions.describe_target("CHEMBLZZZ", "Some Kinase", "SINGLE PROTEIN")
+        assert "no disponible" in out.lower()
+
+    def test_describe_process_known(self):
+        from app.core import descriptions
+
+        assert descriptions.describe_process("Apoptosis")
+        assert descriptions.describe_process("Cellular response to hypoxia")
+        assert descriptions.describe_process("Totally unknown process") == ""
+
+
+class TestFasterProcessCaps:
+    def test_multi_target_crossing_caps_at_15(self, monkeypatch):
+        calls = []
+
+        def fake_single(tid, **kwargs):
+            calls.append(tid)
+            return []
+
+        monkeypatch.setattr(chembl_client, "get_compounds_for_target", fake_single)
+        many = [f"CHEMBL{i}" for i in range(100)]
+        chembl_client.get_compounds_for_targets(many)  # default max_targets now 15
+        assert len(calls) == 15
