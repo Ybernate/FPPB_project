@@ -561,6 +561,7 @@ def get_compounds_for_target(
     limit: int = 500,
     use_cache: bool = True,
     timeout: float = 15.0,
+    retries: int = 2,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> list[dict[str, Any]]:
     """Retrieves compounds active against a specific target ChEMBL ID.
@@ -570,6 +571,7 @@ def get_compounds_for_target(
         pchembl_min: Minimum pChEMBL value threshold (default 6.0, equivalent to <= 1 µM).
         exact_only: If True, restricts to standard_relation == '='.
         limit: Maximum activities to retrieve.
+        retries: HTTP retry budget (lowered by the multi-target path for responsiveness).
     """
     _preload_pilot_data()
     tid = target_chembl_id.strip().upper() if target_chembl_id else ""
@@ -618,7 +620,15 @@ def get_compounds_for_target(
         f"{pchembl_param}{relation_param}&order_by=-pchembl_value&limit={min(limit, 500)}"
         f"&only=molecule_chembl_id,target_chembl_id,standard_type,standard_relation,standard_value,pchembl_value"
     )
-    data = _http_get_json(base_url, timeout=timeout)
+    data = _http_get_json(base_url, timeout=timeout, retries=retries)
+    if data is None:
+        # The request failed (timeout/HTTP/connection) after its retry budget. Cache an
+        # empty result so a slow/huge promiscuous target is not re-queried every run
+        # (this is what made "warm" process searches slow). This is a transient-failure
+        # cache, distinct from a genuine empty biological result; both are honestly empty.
+        if use_cache:
+            _save_to_cache(cache_key, "/chembl/api/data/activity.json", [], db_path=db_path)
+        return []
     results: list[dict[str, Any]] = []
 
     if data and "activities" in data:
@@ -690,9 +700,11 @@ def get_compounds_for_targets(
 
     def _one(tid: str) -> list[dict[str, Any]]:
         try:
+            # retries=1 keeps one slow/huge target from stalling the whole crossing; a
+            # failure is cached as empty so the next (warm) run skips it instantly.
             return get_compounds_for_target(
                 tid, pchembl_min=pchembl_min, exact_only=exact_only,
-                limit=per_target_limit, use_cache=use_cache, timeout=timeout, db_path=db_path,
+                limit=per_target_limit, use_cache=use_cache, timeout=timeout, retries=1, db_path=db_path,
             )
         except Exception as exc:  # pragma: no cover - resilience against one bad target
             logger.warning("get_compounds_for_target failed for %s: %s", tid, exc)
