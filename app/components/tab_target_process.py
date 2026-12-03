@@ -18,12 +18,37 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from app.core import build_info, chembl_client, data_loader, scoring, reactome_client
+from app.core import build_info, chembl_client, data_loader, descriptions, scoring, reactome_client
 from app.components import cards, charts, disclaimers, export
 
 logger = logging.getLogger(__name__)
 
 MAX_TARGET_COMPOUNDS = 50
+
+
+def _resolve_mol_names(compounds: list[dict[str, Any]], limit: int = 40) -> dict[str, str]:
+    """Resolves readable names for the top molecules shown (by pChEMBL), cached in ChEMBL.
+
+    get_compounds_for_target returns only molecule IDs; this fetches pref_names for the
+    most potent ones so charts/tables show human-readable labels instead of bare IDs.
+    """
+    def _p(c):
+        try:
+            return float(c.get("pchembl")) if c.get("pchembl") is not None else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    top = sorted(
+        {c.get("chembl_mol") for c in compounds if c.get("chembl_mol")},
+        key=lambda m: max((_p(c) for c in compounds if c.get("chembl_mol") == m), default=0.0),
+        reverse=True,
+    )[:limit]
+    names: dict[str, str] = {}
+    for mol in top:
+        info = chembl_client.get_molecule_by_chembl_id(mol)
+        if info and info.get("name") and info["name"] != mol:
+            names[mol] = info["name"]
+    return names
 
 
 def _demo_index_notice() -> None:
@@ -159,6 +184,7 @@ def _render_protein_submode(only_plants: bool, pchembl_min: float) -> None:
     uniprot = target.get("uniprot", "")
 
     st.subheader(f"Diana: {tname} ({query.strip().upper()})")
+    st.info("🧬 " + descriptions.describe_target(query.strip(), tname, target.get("target_type", "")))
     col1, col2 = st.columns(2)
     with col1:
         st.markdown(f"**ChEMBL Target ID:** [{tid}](https://www.ebi.ac.uk/chembl/target_report_card/{tid}/)")
@@ -193,8 +219,8 @@ def _render_protein_submode(only_plants: bool, pchembl_min: float) -> None:
                 "La ausencia de datos no implica ausencia de relación biológica."
             )
     with tab_potency:
-        st.caption("Potencia de cada molécula activa (una marca por medición).")
-        charts.render_target_dotplot(raw_compounds)
+        st.caption("¿Qué moléculas son más potentes sobre esta proteína? (una marca por medición)")
+        charts.render_molecule_potency(raw_compounds, mol_names=_resolve_mol_names(raw_compounds))
     with tab_quality:
         st.caption("¿Cuánta y qué tipo de evidencia respalda esta diana?")
         charts.render_evidence_quality(raw_compounds)
@@ -272,7 +298,12 @@ def _render_process_submode(only_plants: bool, pchembl_min: float) -> None:
     stid = top_pw.get("stId", "")
     participants = reactome_client.get_pathway_participants(stid)
 
-    pw_name_es = reactome_client.translate_pathway_name(top_pw.get("name", ""))
+    pw_name_es = reactome_client.translate_pathway_name(top_pw.get("name", ""), st_id=stid)
+    # Plain-language explanation of the process for any reader.
+    proc_desc = descriptions.describe_process(top_pw.get("name", ""))
+    pw_desc = proc_desc or descriptions.describe_pathway(stid)
+    if pw_desc:
+        st.info(f"📖 **{pw_name_es}** — {pw_desc}")
     st.markdown(
         f"**Dianas proteicas participantes en** *{pw_name_es}*: {len(participants)} proteínas"
     )
@@ -295,15 +326,16 @@ def _render_process_submode(only_plants: bool, pchembl_min: float) -> None:
         target_ids = [t.get("target_chembl_id", "") for t in pathway_targets if t.get("target_chembl_id")]
         n_targets_total = len(target_ids)
         all_compounds = chembl_client.get_compounds_for_targets(
-            target_ids, pchembl_min=pchembl_min, exact_only=True, max_targets=25
+            target_ids, pchembl_min=pchembl_min, exact_only=True, max_targets=15
         )
         molecule_rows, plants_found, considered = _compounds_to_plants(all_compounds, only_plants)
         status.update(label="Cruce completado.", state="complete")
 
-    if n_targets_total > 25:
-        st.caption(
-            f"Se analizaron 25 de {n_targets_total} proteínas participantes (las más relevantes) "
-            "para mantener la respuesta ágil."
+    if n_targets_total > 15:
+        st.warning(
+            f"⚠️ Resultado **parcial**: se analizaron 15 de {n_targets_total} proteínas "
+            "participantes (para mantener la respuesta ágil). Los gráficos y rankings "
+            "reflejan ese subconjunto."
         )
 
     evidence = scoring.calculate_target_evidence_score(
@@ -332,8 +364,8 @@ def _render_process_submode(only_plants: bool, pchembl_min: float) -> None:
         else:
             st.info("No se hallaron plantas en el índice para las moléculas activas de esta ruta.")
     with tab_potency_p:
-        st.caption(f"Potencia de las moléculas activas sobre proteínas de *{pw_name_es}* ({len(all_compounds)} mediciones).")
-        charts.render_target_dotplot(all_compounds)
+        st.caption(f"¿Qué moléculas son más potentes sobre las proteínas de *{pw_name_es}*? ({len(all_compounds)} mediciones)")
+        charts.render_molecule_potency(all_compounds, mol_names=_resolve_mol_names(all_compounds))
     with tab_quality_p:
         st.caption(f"Composición de la evidencia para *{pw_name_es}*.")
         charts.render_evidence_quality(all_compounds)
