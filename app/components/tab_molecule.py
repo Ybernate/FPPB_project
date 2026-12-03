@@ -23,6 +23,52 @@ logger = logging.getLogger(__name__)
 
 MAX_ACTIVITY_COMPOUNDS = 50
 
+# Small Spanish->English map for common compound names so a Spanish query reaches
+# ChEMBL's English pref_names/synonyms. Not exhaustive: the raw query is also tried.
+_COMPOUND_NAME_ES_EN: dict[str, str] = {
+    "cafeina": "caffeine",
+    "quercetina": "quercetin",
+    "vainillina": "vanillin",
+    "artemisinina": "artemisinin",
+    "penicilina": "penicillin",
+    "tetrodotoxina": "tetrodotoxin",
+    "curcumina": "curcumin",
+    "resveratrol": "resveratrol",
+    "capsaicina": "capsaicin",
+    "morfina": "morphine",
+    "cocaina": "cocaine",
+    "nicotina": "nicotine",
+    "acido cafeico": "caffeic acid",
+    "acido ascorbico": "ascorbic acid",
+    "acido salicilico": "salicylic acid",
+    "aspirina": "aspirin",
+    "atropina": "atropine",
+    "quinina": "quinine",
+    "colchicina": "colchicine",
+    "escopolamina": "scopolamine",
+}
+
+
+def _name_variants(query: str) -> list[str]:
+    """Returns name candidates to try against ChEMBL: ES->EN mapping, then the raw text.
+
+    Accent/case-normalised for the lookup; the original query is always included as a
+    fallback so English or systematic names still work.
+    """
+    import unicodedata
+
+    raw = query.strip()
+    norm = unicodedata.normalize("NFD", raw.lower())
+    norm = "".join(c for c in norm if unicodedata.category(c) != "Mn")
+    norm = norm.strip()
+    variants: list[str] = []
+    mapped = _COMPOUND_NAME_ES_EN.get(norm)
+    if mapped:
+        variants.append(mapped)
+    if raw not in variants:
+        variants.append(raw)
+    return variants
+
 
 def detect_molecule_format(query: str) -> tuple[str, str]:
     """Auto-detects the format of a chemical search term.
@@ -83,6 +129,15 @@ def _resolve_molecule_entity(query: str, detected_type: str) -> Optional[dict[st
             "inchikey_block1": fb,
             "smiles": top.get("smiles", ""),
         })
+
+    # Not in the local index: look the NAME up directly in ChEMBL so well-known
+    # compounds resolve even if no plant in the index contains them (caffeine,
+    # quercetin, artemisinin…). Try the Spanish->English name first, then the raw text.
+    if detected_type == "NAME":
+        for candidate in _name_variants(q):
+            hit = chembl_client.search_molecule_by_name(candidate)
+            if hit and hit.get("chembl_id"):
+                return hit
 
     # Raw ChEMBL ID not in the local compounds table: resolve structure via ChEMBL.
     if detected_type == "CHEMBL_ID":
@@ -204,6 +259,21 @@ def render_molecule_tab() -> None:
         if uniprots:
             pathways = reactome_client.get_pathway_enrichment(uniprots, page_size=10).get("pathways", [])
         status.update(label="Recuperación completada.", state="complete")
+
+    # Classify how the molecule relates to the botanical inventory, honestly (3.6).
+    if not plants:
+        if cid:
+            st.info(
+                "🧪 **Molécula externa al inventario botánico.** Se encontró en ChEMBL, pero "
+                "no hay una planta en el índice local (LOTUS/COCONUT) que la reporte. Esto es "
+                "esperable para compuestos de origen microbiano, animal o sintético "
+                "(p. ej. penicilina, tetrodotoxina). No se le atribuye origen vegetal."
+            )
+        else:
+            st.info(
+                "🧪 Molécula sin asociación vegetal conocida y sin coincidencia en ChEMBL "
+                "con bioactividad humana registrada."
+            )
 
     # Evidence indicator
     evidence = scoring.calculate_molecule_evidence_score(mol_entity, activities, plants)

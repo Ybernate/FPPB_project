@@ -288,17 +288,23 @@ def _render_process_submode(only_plants: bool, pchembl_min: float) -> None:
     )
 
     # Real target -> molecule -> plant pipeline for the top pathway (review V8).
+    # A pathway can have 100+ participant targets; we cross them CONCURRENTLY with a cap
+    # so the search returns in seconds instead of hanging on sequential network calls.
     with st.status("Cruzando participantes con bioactividad y plantas…", expanded=False) as status:
         pathway_targets = chembl_client.search_targets_by_uniprots(participants)
-        all_compounds: list[dict[str, Any]] = []
-        for t in pathway_targets:
-            all_compounds.extend(
-                chembl_client.get_compounds_for_target(
-                    t.get("target_chembl_id", ""), pchembl_min=pchembl_min, exact_only=True
-                )
-            )
+        target_ids = [t.get("target_chembl_id", "") for t in pathway_targets if t.get("target_chembl_id")]
+        n_targets_total = len(target_ids)
+        all_compounds = chembl_client.get_compounds_for_targets(
+            target_ids, pchembl_min=pchembl_min, exact_only=True, max_targets=25
+        )
         molecule_rows, plants_found, considered = _compounds_to_plants(all_compounds, only_plants)
         status.update(label="Cruce completado.", state="complete")
+
+    if n_targets_total > 25:
+        st.caption(
+            f"Se analizaron 25 de {n_targets_total} proteínas participantes (las más relevantes) "
+            "para mantener la respuesta ágil."
+        )
 
     evidence = scoring.calculate_target_evidence_score(
         {"pref_name": pw_name_es}, all_compounds, plants_found
@@ -307,25 +313,30 @@ def _render_process_submode(only_plants: bool, pchembl_min: float) -> None:
     disclaimers.render_preclinical_disclaimer()
 
     st.markdown("---")
-    st.subheader(f"Plantas Fuente Vinculadas a la Ruta ({len(plants_found)} especies)")
-    if plants_found:
-        plant_potency: dict[str, int] = {}
-        for row in molecule_rows:
-            for name in [n.strip() for n in str(row["Plantas Fuente"]).split(",")]:
-                if name and name != "Sin planta en índice":
-                    plant_potency[name] = plant_potency.get(name, 0) + 1
-        charts.render_ranked_plant_bar(plant_potency)
-        if molecule_rows:
-            st.dataframe(pd.DataFrame(molecule_rows), width="stretch", height=220)
-    else:
-        st.info(
-            "No se hallaron plantas en el índice para las moléculas activas de esta ruta."
-        )
-
-    # Evidence quality of the measurements behind this process.
-    if all_compounds:
-        with st.expander("💪 Calidad de la evidencia medida para esta ruta", expanded=False):
-            charts.render_evidence_quality(all_compounds)
+    # Charts are all driven by THIS process's compounds (all_compounds), so changing the
+    # process changes the graphs. Nothing reuses a global/previous result (fixes 3.7).
+    tab_plants_p, tab_potency_p, tab_quality_p = st.tabs([
+        "🌿 Plantas Fuente", "🎯 Potencia de Moléculas", "💪 Calidad de Evidencia",
+    ])
+    with tab_plants_p:
+        st.caption(f"Plantas que aportan moléculas activas sobre proteínas de *{pw_name_es}*.")
+        if plants_found:
+            plant_potency: dict[str, int] = {}
+            for row in molecule_rows:
+                for name in [n.strip() for n in str(row["Plantas Fuente"]).split(",")]:
+                    if name and name != "Sin planta en índice":
+                        plant_potency[name] = plant_potency.get(name, 0) + 1
+            charts.render_ranked_plant_bar(plant_potency)
+            if molecule_rows:
+                st.dataframe(pd.DataFrame(molecule_rows), width="stretch", height=220)
+        else:
+            st.info("No se hallaron plantas en el índice para las moléculas activas de esta ruta.")
+    with tab_potency_p:
+        st.caption(f"Potencia de las moléculas activas sobre proteínas de *{pw_name_es}* ({len(all_compounds)} mediciones).")
+        charts.render_target_dotplot(all_compounds)
+    with tab_quality_p:
+        st.caption(f"Composición de la evidencia para *{pw_name_es}*.")
+        charts.render_evidence_quality(all_compounds)
 
     from app.core import evidence as _ev
     disclaimers.render_evidence_legend([

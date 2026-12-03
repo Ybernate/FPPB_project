@@ -244,7 +244,7 @@ def get_compound_plants(
                         o.source_db
         FROM occurrences o
         JOIN organisms org ON o.organism_id = org.organism_id
-        WHERE o.inchikey_block1 = ?
+        WHERE o.inchikey_block1 = ? AND org.is_plant = 1
         ORDER BY o.reference_count DESC
         """,
         (target_block,),
@@ -287,7 +287,7 @@ def get_plants_for_blocks(
                             o.source_db
             FROM occurrences o
             JOIN organisms org ON o.organism_id = org.organism_id
-            WHERE o.inchikey_block1 IN ({placeholders})
+            WHERE o.inchikey_block1 IN ({placeholders}) AND org.is_plant = 1
             ORDER BY o.reference_count DESC
             """,
             chunk,

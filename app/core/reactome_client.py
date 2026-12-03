@@ -17,6 +17,7 @@ Features:
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import logging
 import sqlite3
@@ -285,7 +286,10 @@ def get_pathway_enrichment(
             "total_targets": 0,
         }
 
-    id_hash = str(hash(",".join(clean_ids)))
+    # Deterministic key (SHA-256) so the persistent cache survives restarts — Python's
+    # built-in hash() is salted per process and would miss the cache after a reboot
+    # (master prompt 2.1). clean_ids is already sorted+deduped above.
+    id_hash = hashlib.sha256(",".join(clean_ids).encode("utf-8")).hexdigest()[:32]
     cache_key = f"reactome:enrichment:{id_hash}:{page_size}"
 
     if use_cache:
@@ -558,19 +562,40 @@ def _load_pathways_es() -> dict[str, str]:
     return _pathways_es
 
 
+def _curated_by_name(name: str) -> Optional[str]:
+    """Consults the shared curated glossary by English name (runtime fallback).
+
+    Lets translations work even before data/pathways_es.json is regenerated, and never
+    produces a word-by-word translation: returns None when not confidently translatable.
+    """
+    try:
+        import sys as _sys
+
+        scripts_dir = PROJECT_ROOT / "scripts"
+        if str(scripts_dir) not in _sys.path:
+            _sys.path.insert(0, str(scripts_dir))
+        from pathways_es_glossary import translate_curated
+
+        return translate_curated(name)
+    except Exception:  # pragma: no cover - glossary optional
+        return None
+
+
 def translate_pathway_name(name_or_stid: str, st_id: str = "") -> str:
     """Returns the Spanish pathway name when available, else the original English name.
 
-    Pass the stId when known for a reliable lookup; otherwise the English name is
-    returned unchanged (graceful degradation when no translation exists).
+    Lookup order: (1) built translation table by stId, (2) table by name, (3) curated
+    glossary by name at runtime. If none applies, the English name is returned
+    unchanged — we never show a lossy word-by-word translation (user feedback 3.4).
     """
     table = _load_pathways_es()
     if st_id and st_id in table:
         return table[st_id]
-    # name_or_stid may itself be an stId.
     if name_or_stid in table:
         return table[name_or_stid]
-    return name_or_stid
+    # name_or_stid is treated as an English pathway name here.
+    curated = _curated_by_name(name_or_stid)
+    return curated or name_or_stid
 
 
 def is_ca_panel_pathway(pathway: dict[str, Any]) -> bool:

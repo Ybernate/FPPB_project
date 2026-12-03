@@ -212,8 +212,11 @@ def render_plant_tab() -> None:
         st.caption("¿Qué compuestos dominan la evidencia fitoquímica reportada?")
         charts.render_phytochemical_composition(compounds)
     with tab_net:
-        st.caption("¿Qué compuestos aportan la cobertura de blancos proteicos?")
-        charts.render_tripartite_network(canonical_name, compounds, activities)
+        st.caption(
+            "Explora en ambos sentidos: elige una molécula para ver sus proteínas, o una "
+            "proteína para ver sus moléculas."
+        )
+        charts.render_interactive_network(canonical_name, compounds, activities)
     with tab_paths:
         st.caption("¿Qué rutas biológicas están sobre-representadas entre los blancos medidos?")
         charts.render_pathway_bar_chart(pathways, activities=activities)

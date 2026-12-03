@@ -126,20 +126,44 @@ def _save_to_cache(cache_key: str, endpoint: str, data: Any, db_path: Path = DEF
             pass
 
 
-def _http_get_json(url: str, timeout: float = 12.0) -> Optional[dict[str, Any]]:
-    """Performs an HTTP GET request with standard User-Agent and JSON decoding."""
+def _http_get_json(url: str, timeout: float = 12.0, retries: int = 2) -> Optional[dict[str, Any]]:
+    """HTTP GET with bounded retries, exponential backoff + jitter, and typed errors.
+
+    Error handling is differentiated (master prompt 3.2):
+    - HTTP 4xx (except 429): client error, no retry, returns None.
+    - HTTP 429 / 5xx: transient server error, retried with backoff.
+    - Timeout / connection error: retried with backoff.
+    The ``timeout`` applies to BOTH connect and read (urllib semantics), so a request
+    never hangs indefinitely. Retries are capped so a failing endpoint can't stall the UI.
+    """
+    import random
+
     req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            if response.status == 200:
-                body = response.read().decode("utf-8")
-                return json.loads(body)
-    except urllib.error.HTTPError as he:
-        logger.warning("HTTP %d for URL: %s", he.code, url)
-        return None
-    except Exception as exc:
-        logger.warning("Network request failed for URL %s: %s", url, exc)
-        return None
+    attempts = max(1, retries + 1)
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                if response.status == 200:
+                    return json.loads(response.read().decode("utf-8"))
+                return None
+        except urllib.error.HTTPError as he:
+            # Retry only on rate-limit / server errors; give up on other 4xx.
+            if he.code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
+                sleep_s = min(8.0, (2 ** attempt)) + random.uniform(0, 0.4)
+                logger.warning("HTTP %d for %s — retry %d/%d in %.1fs", he.code, url, attempt + 1, attempts - 1, sleep_s)
+                time.sleep(sleep_s)
+                continue
+            logger.warning("HTTP %d for URL: %s", he.code, url)
+            return None
+        except Exception as exc:
+            # Timeout / connection reset: retry with backoff, then give up quietly.
+            if attempt < attempts - 1:
+                sleep_s = min(8.0, (2 ** attempt)) + random.uniform(0, 0.4)
+                logger.warning("Network error for %s (%s) — retry %d/%d in %.1fs", url, exc, attempt + 1, attempts - 1, sleep_s)
+                time.sleep(sleep_s)
+                continue
+            logger.warning("Network request failed for URL %s: %s", url, exc)
+            return None
     return None
 
 
@@ -583,21 +607,18 @@ def get_compounds_for_target(
         if cached is not None:
             return list(cached)
 
-    # 2. Fetch from ChEMBL REST API, most potent first so a modest limit still
-    #    returns the biologically interesting hits (efficiency for Protein/Process mode).
+    # 2. Fetch from ChEMBL REST API. One request only (potency-ordered); results are
+    #    also sorted client-side so correctness never depends on order_by. A single
+    #    request per target keeps Process mode (many targets) responsive.
     relation_param = "&standard_relation=%3D" if exact_only else ""
     pchembl_param = f"&pchembl_value__gte={pchembl_min}" if pchembl_min is not None else ""
     base_url = (
         f"{CHEMBL_BASE_URL}/activity.json?target_chembl_id={tid}"
         f"&standard_type__in=IC50,Ki&standard_units=nM&target_organism=Homo%20sapiens"
-        f"{pchembl_param}{relation_param}&limit={min(limit, 500)}"
+        f"{pchembl_param}{relation_param}&order_by=-pchembl_value&limit={min(limit, 500)}"
         f"&only=molecule_chembl_id,target_chembl_id,standard_type,standard_relation,standard_value,pchembl_value"
     )
-    # Try potency-ordered first; fall back to unordered on a transient server error so a
-    # one-off HTTP 500 never turns into an empty result. Sorting is also enforced below.
-    data = _http_get_json(base_url + "&order_by=-pchembl_value", timeout=timeout)
-    if data is None:
-        data = _http_get_json(base_url, timeout=timeout)
+    data = _http_get_json(base_url, timeout=timeout)
     results: list[dict[str, Any]] = []
 
     if data and "activities" in data:
@@ -635,6 +656,54 @@ def get_compounds_for_target(
         _save_to_cache(cache_key, "/chembl/api/data/activity.json", results, db_path=db_path)
 
     return results
+
+
+def get_compounds_for_targets(
+    target_chembl_ids: list[str],
+    pchembl_min: float = 6.0,
+    exact_only: bool = True,
+    per_target_limit: int = 150,
+    max_targets: int = 25,
+    max_workers: int = 10,
+    use_cache: bool = True,
+    timeout: float = 10.0,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> list[dict[str, Any]]:
+    """Fetches active compounds for MANY targets concurrently and with a cap.
+
+    Process mode can produce 100+ targets from one pathway; calling the single-target
+    function once per target in series took minutes and timed out. This caps the number
+    of targets considered (``max_targets``), runs the per-target fetches on a thread pool,
+    and tolerates individual timeouts (a failed target contributes nothing instead of
+    aborting the whole search). Cached targets resolve with no network call.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    ids = [t.strip().upper() for t in target_chembl_ids if t and t.strip()]
+    # De-dupe, keep order, and cap the breadth so the search stays responsive.
+    seen: set[str] = set()
+    ordered = [t for t in ids if not (t in seen or seen.add(t))][:max_targets]
+    if not ordered:
+        return []
+
+    out: list[dict[str, Any]] = []
+
+    def _one(tid: str) -> list[dict[str, Any]]:
+        try:
+            return get_compounds_for_target(
+                tid, pchembl_min=pchembl_min, exact_only=exact_only,
+                limit=per_target_limit, use_cache=use_cache, timeout=timeout, db_path=db_path,
+            )
+        except Exception as exc:  # pragma: no cover - resilience against one bad target
+            logger.warning("get_compounds_for_target failed for %s: %s", tid, exc)
+            return []
+
+    workers = max(1, min(max_workers, len(ordered)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for rows in pool.map(_one, ordered):
+            out.extend(rows)
+
+    return out
 
 
 def search_target_by_gene_or_name(
@@ -956,6 +1025,55 @@ def get_molecule_by_chembl_id(
             "inchikey_block1": ik.split("-")[0] if ik else "",
             "smiles": structs.get("canonical_smiles", "") or "",
         }
+    if use_cache:
+        _save_to_cache(cache_key, "/chembl/api/data/molecule.json", result or {}, db_path=db_path)
+    return result
+
+
+def search_molecule_by_name(
+    name: str,
+    use_cache: bool = True,
+    timeout: float = 12.0,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> Optional[dict[str, Any]]:
+    """Resolves a common/preferred compound name to a ChEMBL molecule.
+
+    Lets the Molecule tab find well-known compounds (caffeine, quercetin, artemisinin…)
+    that are not in the local botanical index. Tries the preferred-name endpoint first,
+    then the molecule synonym endpoint. Returns a dict with
+    name, chembl_id, inchikey, inchikey_block1, smiles — or None.
+    """
+    q = (name or "").strip()
+    if not q:
+        return None
+
+    cache_key = f"chembl:mol_by_name:{q.lower()}"
+    if use_cache and (cached := _get_from_cache(cache_key, db_path=db_path)) is not None:
+        return cached or None
+
+    only = "molecule_chembl_id,pref_name,molecule_structures"
+    qq = urllib.parse.quote(q)
+    urls = [
+        f"{CHEMBL_BASE_URL}/molecule.json?pref_name__iexact={qq}&limit=1&only={only}",
+        f"{CHEMBL_BASE_URL}/molecule.json?molecule_synonyms__molecule_synonym__iexact={qq}&limit=1&only={only}",
+    ]
+    result: Optional[dict[str, Any]] = None
+    for url in urls:
+        data = _http_get_json(url, timeout=timeout)
+        mols = (data or {}).get("molecules") or []
+        if mols:
+            m = mols[0]
+            structs = m.get("molecule_structures") or {}
+            ik = structs.get("standard_inchi_key", "") or ""
+            result = {
+                "name": m.get("pref_name") or q,
+                "chembl_id": m.get("molecule_chembl_id"),
+                "inchikey": ik,
+                "inchikey_block1": ik.split("-")[0] if ik else "",
+                "smiles": structs.get("canonical_smiles", "") or "",
+            }
+            break
+
     if use_cache:
         _save_to_cache(cache_key, "/chembl/api/data/molecule.json", result or {}, db_path=db_path)
     return result
