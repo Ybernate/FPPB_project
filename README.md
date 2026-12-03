@@ -262,6 +262,23 @@ Uno de los pilares metodológicos del proyecto es no ocultar las limitaciones in
 7. **Modelo de procedencia de la evidencia (`app/core/evidence.py`):**
    Cada relación mostrada se clasifica en una **categoría de evidencia** y se rastrea a su fuente: *ocurrencia reportada* (LOTUS/COCONUT), *bioactividad medida* (ChEMBL), *pertenencia a ruta* (Reactome), *enriquecimiento estadístico* (Reactome ORA) y *relación derivada de varios pasos*. Una **leyenda** en cada pestaña explica qué significa cada tipo. Regla central: una planta **nunca** se presenta como si actuara directamente sobre una ruta; el vínculo planta↔ruta es una inferencia (planta → metabolito → proteína medida → participante de ruta) y se etiqueta como tal. Membresía en Reactome y medición en ChEMBL se muestran como **dos capas de evidencia distintas**.
 
+### Rendimiento y robustez de red (auditoría round 3)
+- **Búsqueda de procesos sin cuelgues:** una ruta puede tener 100+ proteínas participantes; el cruce proteína→molécula→planta ahora se ejecuta en paralelo con un **tope de 25 proteínas** (las más conectadas), se divulga cuántas se analizaron, y un fallo en una proteína no aborta las demás. Apoptosis pasó de >5 min a ~20 s en frío y es casi instantánea en caliente.
+- **Cliente ChEMBL robusto:** timeouts de conexión y lectura, reintentos acotados con *backoff* exponencial y *jitter*, y manejo diferenciado de timeout / error HTTP / respuesta vacía. Una consulta nunca bloquea la interfaz indefinidamente.
+- **Caché determinista:** las claves de la caché de enriquecimiento Reactome usan **SHA-256** (no `hash()` de Python, que cambia entre procesos), de modo que la caché persistente sobrevive a reinicios.
+
+### Clasificación de organismos (origen vs. ensayo)
+- Solo organismos con `is_plant = 1` se muestran como **plantas fuente**. En la ingesta completa, los organismos de COCONUT (que incluye bacterias, hongos y animales) ya no se marcan como planta por defecto. Una molécula sin planta en el índice se muestra como **molécula externa al inventario botánico** (p. ej. penicilina, tetrodotoxina), sin atribuirle origen vegetal.
+
+### Búsqueda molecular ampliada
+- El módulo de moléculas busca en el índice botánico local **y** en ChEMBL por nombre/sinónimo (con mapeo español→inglés para nombres comunes), así que compuestos como cafeína, quercetina, vainillina, artemisinina, penicilina o tetrodotoxina se encuentran aunque no tengan origen vegetal.
+
+### Red interactiva Planta ↔ Moléculas ↔ Proteínas
+- La red es **bidireccional y explorable**: se selecciona cualquier nodo (planta, molécula o proteína) con búsqueda por nombre/ID, se resaltan sus conexiones y un panel de detalle lista las aristas con su trazabilidad (tipo de ensayo, relación, pChEMBL). Las aristas planta→molécula se etiquetan como *ocurrencia reportada* y las molécula↔proteína como *bioactividad medida*.
+
+### Traducción de rutas
+- Se reemplazó la traducción palabra por palabra (que producía textos como "celular respuesra a hypoxia") por un **glosario científico curado** con coincidencia de frase completa; cuando no hay una traducción validada se muestra el **nombre oficial en inglés** en vez de una traducción incorrecta. El nombre en inglés y el `stId` siempre se conservan.
+
 ### Comprensible para cualquier persona
 La portada incluye un desplegable *"¿Qué es esto y cómo se usa?"* en lenguaje llano; cada visualización lleva una pregunta corta que indica qué responde, y el puntaje se muestra como un **perfil de barras** con numerador/denominador reales. El objetivo es que tanto alguien sin formación como un especialista puedan leer los resultados sin malinterpretarlos.
 

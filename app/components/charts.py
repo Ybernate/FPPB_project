@@ -920,3 +920,199 @@ def render_pathway_evidence_detail(
             st.caption("Medición cuantitativa de ChEMBL. No implica que regulen la ruta completa.")
         else:
             st.caption("Ninguna molécula del conjunto se midió sobre proteínas de esta ruta.")
+
+
+def render_interactive_network(
+    plant_name: str,
+    compounds: list[dict[str, Any]],
+    activities: list[dict[str, Any]],
+    state_key: str = "net_selected_node",
+    max_molecules: int = 20,
+    max_targets: int = 40,
+) -> None:
+    """Bidirectional, explorable Planta → Moléculas → Proteínas network (feedback 3.3).
+
+    Exploration is driven by a node selector (robust across Streamlit versions and
+    testable, unlike Plotly click events): pick ANY node — plant, molecule or protein —
+    and the graph highlights its connections while a detail panel lists them, so a user
+    can go molecule→proteins and protein→molecules without leaving the view. Every edge
+    keeps its traceability (measurement type, relation, pChEMBL) in the detail panel, and
+    unmeasured/derived relations are labelled as such. Node count is capped and a search
+    box lets the user jump to a node by name/ID.
+    """
+    if not compounds or not activities:
+        st.info("No hay suficientes interacciones medidas para construir la red.")
+        return
+
+    # --- Build the graph from measured data only (molecule↔protein edges are ChEMBL
+    #     measurements; plant→molecule edges are reported occurrences). ---
+    mol_name: dict[str, str] = {}
+    for c in compounds:
+        cid = c.get("chembl_id")
+        if cid:
+            mol_name[cid] = c.get("name") or c.get("nombre") or cid
+
+    edges: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    mol_targets: dict[str, set[str]] = {}
+    target_mols: dict[str, set[str]] = {}
+    target_name: dict[str, str] = {}
+    for a in activities:
+        mol = a.get("chembl_mol")
+        u = a.get("uniprot")
+        if not mol or not u:
+            continue
+        target_name[u] = a.get("target") or a.get("target_pref_name") or u
+        mol_targets.setdefault(mol, set()).add(u)
+        target_mols.setdefault(u, set()).add(mol)
+        edges.setdefault((mol, u), []).append(a)
+
+    if not mol_targets:
+        st.info("No hay aristas molécula–proteína medidas para esta planta.")
+        return
+
+    # Cap breadth deterministically: most-connected molecules and proteins first.
+    top_mols = sorted(mol_targets, key=lambda m: (len(mol_targets[m]), m), reverse=True)[:max_molecules]
+    top_targets = sorted(
+        {u for m in top_mols for u in mol_targets[m]},
+        key=lambda u: (len(target_mols.get(u, ())), u),
+        reverse=True,
+    )[:max_targets]
+    top_targets_set = set(top_targets)
+
+    # --- Node search / selector (bidirectional entry point) ---
+    node_options: list[str] = [f"🌿 {plant_name}"]
+    node_options += [f"🧪 {mol_name.get(m, m)} ({m})" for m in top_mols]
+    node_options += [f"🎯 {target_name.get(u, u)} ({u})" for u in top_targets]
+
+    search = st.text_input(
+        "Buscar un nodo (planta, molécula o proteína):",
+        key=f"{state_key}_search",
+        placeholder="Ej. curcumin, PTGS2, P35354…",
+    )
+    filtered = [o for o in node_options if search.strip().lower() in o.lower()] if search.strip() else node_options
+    if not filtered:
+        st.caption("Ningún nodo coincide con la búsqueda; mostrando todos.")
+        filtered = node_options
+
+    selected_label = st.selectbox(
+        "Nodo seleccionado (explora sus conexiones):",
+        filtered,
+        key=state_key,
+    )
+
+    # Decode selection back to (kind, id).
+    sel_kind, sel_id = "plant", None
+    if selected_label.startswith("🧪") or selected_label.startswith("🎯"):
+        sel_kind = "molecule" if selected_label.startswith("🧪") else "target"
+        sel_id = selected_label[selected_label.rfind("(") + 1 : selected_label.rfind(")")]
+
+    # --- Layout: plant (x=0), molecules (x=1), proteins (x=2) ---
+    import plotly.graph_objects as _go
+
+    plant_xy = (0.0, 0.5)
+    mol_xy = {m: (1.0, (i + 1) / (len(top_mols) + 1)) for i, m in enumerate(top_mols)}
+    tgt_xy = {u: (2.0, (j + 1) / (len(top_targets) + 1)) for j, u in enumerate(top_targets)}
+
+    # Which edges are "active" (connected to the selection) for highlighting.
+    def _edge_active(m: str, u: str) -> bool:
+        if sel_kind == "molecule":
+            return m == sel_id
+        if sel_kind == "target":
+            return u == sel_id
+        return True  # plant selected -> all edges in context
+
+    dim_x, dim_y, hot_x, hot_y = [], [], [], []
+    # plant -> molecule edges
+    for m in top_mols:
+        mx, my = mol_xy[m]
+        active = (sel_kind in ("plant",)) or (sel_kind == "molecule" and m == sel_id)
+        (hot_x if active else dim_x).extend([plant_xy[0], mx, None])
+        (hot_y if active else dim_y).extend([plant_xy[1], my, None])
+    # molecule -> protein edges
+    for m in top_mols:
+        for u in mol_targets.get(m, ()):
+            if u not in tgt_xy:
+                continue
+            mx, my = mol_xy[m]; tx, ty = tgt_xy[u]
+            active = _edge_active(m, u)
+            (hot_x if active else dim_x).extend([mx, tx, None])
+            (hot_y if active else dim_y).extend([my, ty, None])
+
+    traces = [
+        _go.Scatter(x=dim_x, y=dim_y, mode="lines",
+                    line={"width": 0.8, "color": "rgba(120,120,120,0.15)"}, hoverinfo="none"),
+        _go.Scatter(x=hot_x, y=hot_y, mode="lines",
+                    line={"width": 1.8, "color": "rgba(214,110,6,0.55)"}, hoverinfo="none"),
+    ]
+
+    # Node traces (one per layer for a clear legend / colour by type).
+    def _node_trace(coords: dict, kind_color: str, labels: dict, sizes_fn) -> _go.Scatter:
+        xs = [c[0] for c in coords.values()]
+        ys = [c[1] for c in coords.values()]
+        ids = list(coords.keys())
+        return _go.Scatter(
+            x=xs, y=ys, mode="markers",
+            marker={"size": [sizes_fn(i) for i in ids], "color": kind_color,
+                    "line": {"width": 1, "color": "#FFFFFF"}},
+            hovertext=[f"{labels.get(i, i)} ({i})" for i in ids], hoverinfo="text",
+        )
+
+    traces.append(_go.Scatter(x=[plant_xy[0]], y=[plant_xy[1]], mode="markers+text",
+                              marker={"size": 30, "color": "#1B4332", "line": {"width": 1.5, "color": "#FFF"}},
+                              text=[f"🌿 {plant_name}"], textposition="top center", hoverinfo="text"))
+    traces.append(_node_trace(mol_xy, "#2D6A4F", mol_name, lambda m: max(12, min(30, 10 + len(mol_targets.get(m, ())) // 2))))
+    traces.append(_node_trace(tgt_xy, "#0072B2", target_name, lambda u: max(9, min(22, 7 + len(target_mols.get(u, ()))))))
+
+    fig = _go.Figure(data=traces, layout=_go.Layout(
+        title={"text": "<b>Red explorable: Planta ↔ Moléculas ↔ Proteínas</b>",
+               "font": {"size": 15, "color": "#1B4332"}, "x": 0.5, "xanchor": "center"},
+        showlegend=False, hovermode="closest",
+        margin={"b": 20, "l": 20, "r": 20, "t": 40},
+        xaxis={"showgrid": False, "zeroline": False, "showticklabels": False,
+               "range": [-0.3, 2.3], "tickvals": [0, 1, 2], "ticktext": ["Planta", "Moléculas", "Proteínas"], "showticklabels": True},
+        yaxis={"showgrid": False, "zeroline": False, "showticklabels": False},
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=460,
+    ))
+    st.plotly_chart(fig)
+
+    # --- Detail panel: bidirectional connections of the selected node ---
+    _render_node_detail(sel_kind, sel_id, plant_name, mol_name, target_name,
+                        mol_targets, target_mols, edges, top_targets_set, set(top_mols))
+
+
+def _render_node_detail(sel_kind, sel_id, plant_name, mol_name, target_name,
+                        mol_targets, target_mols, edges, top_targets_set, top_mols_set) -> None:
+    """Shows the selected node's connections with full edge traceability (feedback 3.3)."""
+    def _edge_lines(mol: str, u: str) -> str:
+        acts = edges.get((mol, u), [])
+        best = None
+        for a in acts:
+            p = a.get("pchembl")
+            try:
+                pv = float(p) if p is not None else None
+            except (TypeError, ValueError):
+                pv = None
+            if pv is not None and (best is None or pv > best):
+                best = pv
+        types = sorted({(a.get("tipo") or a.get("standard_type") or "?") for a in acts})
+        bp = f"pChEMBL máx {best:.1f}" if best is not None else "sin pChEMBL"
+        return f"{', '.join(types)} · {bp} · {len(acts)} medición(es)"
+
+    if sel_kind == "molecule" and sel_id:
+        targets = sorted(mol_targets.get(sel_id, ()))
+        st.markdown(f"**🧪 {mol_name.get(sel_id, sel_id)} ({sel_id})** — {len(targets)} proteína(s) medidas")
+        st.caption("Aristas molécula→proteína: bioactividad **medida** en ChEMBL (trazable).")
+        for u in targets[:30]:
+            st.markdown(f"- 🎯 `{u}` {target_name.get(u, '')} — {_edge_lines(sel_id, u)}")
+    elif sel_kind == "target" and sel_id:
+        mols = sorted(target_mols.get(sel_id, ()))
+        st.markdown(f"**🎯 {target_name.get(sel_id, sel_id)} ({sel_id})** — {len(mols)} molécula(s) medidas")
+        st.caption("Aristas proteína→molécula: bioactividad **medida** en ChEMBL (trazable).")
+        for m in mols[:30]:
+            st.markdown(f"- 🧪 `{m}` {mol_name.get(m, '')} — {_edge_lines(m, sel_id)}")
+    else:
+        st.markdown(f"**🌿 {plant_name}** — {len(top_mols_set)} molécula(s) mostradas")
+        st.caption(
+            "Aristas planta→molécula: **ocurrencia reportada** (LOTUS/COCONUT), no una "
+            "medición. Seleccione una molécula o proteína para ver sus conexiones medidas."
+        )

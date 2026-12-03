@@ -2,17 +2,20 @@
 """Build data/pathways_es.json from Reactome's human pathway list.
 
 Downloads Reactome's ReactomePathways.txt, filters to Homo sapiens rows, and
-writes a JSON map  stId -> {"en": <name>, "es": <name>}.
+writes a JSON map  stId -> {"en": <name>, "es": <name|null>}.
 
-TRADUCCIÓN ASISTIDA / MACHINE-ASSISTED TRANSLATION — NEEDS HUMAN REVIEW.
-Per the code review, we do NOT call any external translation service at build
-time. The Spanish ("es") value is produced by a small built-in word-level
-glossary applied to the English pathway name; untranslated words and gene
-symbols are left verbatim. The result is a draft that MUST be reviewed by a
-human translator before being treated as authoritative Spanish.
+TRANSLATION POLICY (fixed after user feedback 3.4):
+We do NOT call any external translation service at build time, and we do NOT do
+lossy word-by-word translation (that produced grammatical garbage such as
+"celular respuesra a hypoxia"). Instead:
+  * A curated dictionary of validated full/partial Spanish scientific names is
+    applied (phrase-level, longest match first).
+  * When NO confident translation is available, "es" is set to null, and the UI
+    shows the official English name as-is (per instruction: show English before a
+    wrong translation). Gene symbols, molecules and Reactome IDs are never altered.
 
-The script is deliberately resilient: if the download fails it prints an error
-and exits 1 — it never fabricates pathway data.
+The script is resilient: if the download fails it prints an error and exits 1 —
+it never fabricates pathway data.
 
 Usage:
     python scripts/build_pathways_es.py [--limit N]
@@ -22,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -32,105 +34,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_PATH = PROJECT_ROOT / "data" / "pathways_es.json"
 HUMAN_SPECIES = "Homo sapiens"
 
-# Built-in Spanish glossary for common pathway-name words (machine-assisted).
-# Longer multi-word phrases are checked before single words. Gene symbols and
-# unknown tokens are left as-is.
-GLOSSARY_PHRASES = {
-    "cell cycle": "ciclo celular",
-    "cell death": "muerte celular",
-    "immune system": "sistema inmunitario",
-    "innate immune system": "sistema inmunitario innato",
-    "adaptive immune system": "sistema inmunitario adaptativo",
-    "signal transduction": "transducción de señales",
-    "gene expression": "expresión génica",
-    "programmed cell death": "muerte celular programada",
-    "amino acid": "aminoácido",
-    "fatty acid": "ácido graso",
-    "nucleic acid": "ácido nucleico",
-    "extracellular matrix": "matriz extracelular",
-    "membrane transport": "transporte de membrana",
-    "dna repair": "reparación del adn",
-    "dna replication": "replicación del adn",
-}
-
-GLOSSARY_WORDS = {
-    "inflammation": "inflamación",
-    "inflammatory": "inflamatorio",
-    "apoptosis": "apoptosis",
-    "autophagy": "autofagia",
-    "immune": "inmune",
-    "immunity": "inmunidad",
-    "signaling": "señalización",
-    "signalling": "señalización",
-    "signal": "señal",
-    "metabolism": "metabolismo",
-    "metabolic": "metabólico",
-    "biosynthesis": "biosíntesis",
-    "synthesis": "síntesis",
-    "degradation": "degradación",
-    "transport": "transporte",
-    "transcription": "transcripción",
-    "translation": "traducción",
-    "replication": "replicación",
-    "repair": "reparación",
-    "regulation": "regulación",
-    "activation": "activación",
-    "inhibition": "inhibición",
-    "binding": "unión",
-    "receptor": "receptor",
-    "receptors": "receptores",
-    "pathway": "ruta",
-    "pathways": "rutas",
-    "response": "respuesta",
-    "cell": "célula",
-    "cellular": "celular",
-    "cells": "células",
-    "protein": "proteína",
-    "proteins": "proteínas",
-    "lipid": "lípido",
-    "lipids": "lípidos",
-    "glucose": "glucosa",
-    "insulin": "insulina",
-    "oxidation": "oxidación",
-    "phosphorylation": "fosforilación",
-    "mitochondrial": "mitocondrial",
-    "nuclear": "nuclear",
-    "membrane": "membrana",
-    "cycle": "ciclo",
-    "death": "muerte",
-    "disease": "enfermedad",
-    "development": "desarrollo",
-    "differentiation": "diferenciación",
-    "of": "de",
-    "and": "y",
-    "the": "",
-    "in": "en",
-    "by": "por",
-    "to": "a",
-    "via": "vía",
-}
-
-
-def translate_assisted(name: str) -> str:
-    """Word-level machine-assisted translation. Draft only; needs human review."""
-    result = name
-    # Phrase-level replacements first (case-insensitive, preserve nothing fancy).
-    for en, es in GLOSSARY_PHRASES.items():
-        result = re.sub(re.escape(en), es, result, flags=re.IGNORECASE)
-
-    tokens = re.split(r"(\W+)", result)
-    out = []
-    for tok in tokens:
-        low = tok.lower()
-        if low in GLOSSARY_WORDS:
-            repl = GLOSSARY_WORDS[low]
-            out.append(repl)
-        else:
-            out.append(tok)  # gene symbols / unknown words left verbatim
-    translated = "".join(out)
-    # Collapse whitespace introduced by dropped words (e.g. "the" -> "").
-    translated = re.sub(r"\s+", " ", translated).strip()
-    return translated or name
+# The curated glossary lives next to this script and is shared with the app.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pathways_es_glossary import translate_curated  # noqa: E402
 
 
 def download_reactome(url: str) -> str:
@@ -158,8 +64,9 @@ def main() -> int:
         print(f"ERROR: no se pudo descargar ReactomePathways.txt desde {REACTOME_URL}: {exc}", file=sys.stderr)
         return 1
 
-    mapping: dict[str, dict[str, str]] = {}
+    mapping: dict[str, dict] = {}
     total_rows = 0
+    translated_count = 0
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -172,7 +79,10 @@ def main() -> int:
             continue
         if st_id in mapping:
             continue
-        mapping[st_id] = {"en": name, "es": translate_assisted(name)}
+        es = translate_curated(name)  # None when no confident translation
+        if es:
+            translated_count += 1
+        mapping[st_id] = {"en": name, "es": es}
         if args.limit is not None and len(mapping) >= args.limit:
             break
 
@@ -190,7 +100,7 @@ def main() -> int:
 
     print(f"[*] Scanned {total_rows:,} Reactome rows.")
     print(f"[SUCCESS] Wrote {len(mapping):,} human pathway entries to {OUTPUT_PATH}")
-    print("[NOTE] 'es' values are TRADUCCIÓN ASISTIDA (machine-assisted) and need human review.")
+    print(f"[*] {translated_count:,} have a curated Spanish name; the rest fall back to English in the UI.")
     return 0
 
 
